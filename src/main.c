@@ -536,6 +536,12 @@ int main(void)
             break;
         }
 
+        /* The stream and the entry screens draw through their own fetch of the
+         * window surface; refresh ours each frame so it can't go stale. */
+        s = SDL_GetWindowSurface(win);
+        if (!s) {
+            break;
+        }
         pcc_ui_header(s, titleTx);
 
         if (view == VIEW_MENU) {

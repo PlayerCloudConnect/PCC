@@ -1,0 +1,5 @@
+# The payload is built in WSL and the scripts run as POSIX shell: keep LF in
+# the repo and in the working tree, whatever core.autocrlf says on Windows.
+* text=auto eol=lf
+*.png binary
+*.ttf binary

@@ -23,8 +23,12 @@ typedef struct pcc_video {
 
 void pcc_video_init(PccVideo *v, int dst_w, int dst_h);
 
-/* Convert+scale `frame` and present it to `win`. Returns 0 on success. */
-int  pcc_video_present(PccVideo *v, AVFrame *frame, SDL_Window *win);
+/* Convert+scale `frame` onto the window surface. Does NOT flip: the caller
+ * draws any overlay first and then calls pcc_video_flip() once, so a frame
+ * costs a single surface update. Returns 0 on success. */
+int  pcc_video_blit(PccVideo *v, AVFrame *frame, SDL_Window *win);
+
+void pcc_video_flip(SDL_Window *win);
 
 void pcc_video_fini(PccVideo *v);
 

@@ -48,7 +48,7 @@ static int ensure_scaler(PccVideo *v, int w, int h, int fmt)
     return 0;
 }
 
-int pcc_video_present(PccVideo *v, AVFrame *frame, SDL_Window *win)
+int pcc_video_blit(PccVideo *v, AVFrame *frame, SDL_Window *win)
 {
     if (!frame || frame->width <= 0 || frame->height <= 0) {
         return -1;
@@ -66,9 +66,13 @@ int pcc_video_present(PccVideo *v, AVFrame *frame, SDL_Window *win)
     if (ws) {
         /* surf is display-sized, so this is a format-convert copy (no scale). */
         SDL_BlitSurface(v->surf, NULL, ws, NULL);
-        SDL_UpdateWindowSurface(win);
     }
     return 0;
+}
+
+void pcc_video_flip(SDL_Window *win)
+{
+    SDL_UpdateWindowSurface(win);
 }
 
 void pcc_video_fini(PccVideo *v)

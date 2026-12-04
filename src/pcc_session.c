@@ -501,14 +501,14 @@ int pcc_session_stream(ChiakiLog *log, const PccHost *host, const PccHostEntry *
             if (ff.frame) {
                 last_w = ff.frame->width;
                 last_h = ff.frame->height;
-                if (pcc_video_present(&vid, ff.frame, ui->win) == 0) {
+                if (pcc_video_blit(&vid, ff.frame, ui->win) == 0) {
                     presented++;
                     if (set->show_stats && ui->small) {
                         stats_update(&stats, ui->small, presented, lost_total, fec,
                                      last_w, last_h, codec, t0);
                         stats_draw(&stats, ui->win);
-                        SDL_UpdateWindowSurface(ui->win);
                     }
+                    pcc_video_flip(ui->win);
                 }
                 av_frame_free(&ff.frame);
             }
