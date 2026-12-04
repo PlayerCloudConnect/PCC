@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 #define SETTINGS_PATH PCC_DIR "/settings.cfg"
+#define LEGACY_ACCOUNT_PATH PCC_DIR "/account_id.txt"
 
 void pcc_settings_defaults(PccSettings *s)
 {
@@ -32,12 +33,32 @@ static void rtrim(char *s)
     }
 }
 
+/* Pre-1.1 builds read the Account ID from a hand-placed account_id.txt. If
+ * that file is all we have, adopt it so an upgrade doesn't make the user type
+ * the ID again. */
+static void import_legacy_account(PccSettings *s)
+{
+    FILE *f = fopen(LEGACY_ACCOUNT_PATH, "r");
+    if (!f) {
+        return;
+    }
+    char line[sizeof s->account_id];
+    if (fgets(line, sizeof line, f)) {
+        rtrim(line);
+        if (line[0]) {
+            snprintf(s->account_id, sizeof s->account_id, "%s", line);
+        }
+    }
+    fclose(f);
+}
+
 int pcc_settings_load(PccSettings *s)
 {
     pcc_settings_defaults(s);
 
     FILE *f = fopen(SETTINGS_PATH, "r");
     if (!f) {
+        import_legacy_account(s);
         return -1;
     }
     char line[160];
@@ -78,6 +99,9 @@ int pcc_settings_load(PccSettings *s)
     }
     if (s->bitrate < 0 || s->bitrate > 100000) {
         s->bitrate = 0;
+    }
+    if (!s->account_id[0]) {
+        import_legacy_account(s);
     }
     return 0;
 }

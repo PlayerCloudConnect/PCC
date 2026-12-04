@@ -89,6 +89,25 @@ controller feedback. Current version: **1.1.0**.
    the same UI. The Cloud Services screen says plainly that none exist yet.
 4. **Store packaging polish** for the Prospero Homebrew Store release.
 
+## Deploying to the console
+
+The console runs `websrv` (read-only `/fs`) and `elfldr`, and no FTP server, so
+there is no built-in way to push a build onto it. `tools/pccput` is that way: a
+small payload sent over elfldr that listens once on port 9123, writes the files
+it is given under `/data/homebrew/`, and exits. It escalates its own
+credentials to get write access and restores them before leaving, writes to a
+temporary name and renames, and refuses any path outside `/data/homebrew/`.
+
+```sh
+make bundle                                      # build + package
+make -C tools/pccput deploy PS5_HOST=<console-ip> # receiver waits on 9123
+python3 scripts/deploy.py <console-ip> dist/PCC   # push
+./scripts/verify-pcc.sh                           # confirm over websrv
+```
+
+Then launch **PCC** from websrv on the console. A manual install still works:
+extract `dist/PCC-<version>.zip` into `/data/homebrew/`.
+
 ## Using it
 
 Install by extracting `dist/PCC-<version>.zip` into `/data/homebrew/` on the
