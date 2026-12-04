@@ -1,0 +1,649 @@
+/* PCC (Player Cloud Connect) - PS5 homebrew game-streaming client.
+ *
+ * Software framebuffer UI (no GL); DualSense read via the ps5-payload SDL
+ * joystick backend (ScePad) for menus and directly from ScePad while
+ * streaming; text rendered with SDL2_ttf + freetype.
+ *
+ * Screens: main menu, Remote Play host list (scan / register / wake / stream),
+ * Settings (stream profile + PSN Account ID, persisted to settings.cfg),
+ * Cloud Services (status of the planned backends) and About.
+ *
+ * Menu button indices (SDL ps5 joystick btn_map):
+ *   b0 Cross, b1 Circle, b2 Square, b3 Triangle, b9 L1, b10 R1,
+ *   b11/12/13/14 D-pad up/down/left/right.
+ */
+#define SDL_MAIN_HANDLED
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <stdlib.h>
+
+#include <SDL.h>
+#include <SDL_ttf.h>
+
+#include <chiaki/common.h>
+#include <chiaki/log.h>
+
+#include "pcc_discovery.h"
+#include "pcc_regist.h"
+#include "pcc_session.h"
+#include "pcc_settings.h"
+#include "pcc_hosts.h"
+#include "pcc_ui.h"
+
+#define PCC_VERSION "1.1.0"
+
+/* System notification (hand-declared; not in SDL). */
+typedef struct notify_request {
+    char useless1[45];
+    char message[3075];
+} notify_request_t;
+int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
+
+static void pcc_notify(const char *msg)
+{
+    notify_request_t req;
+    bzero(&req, sizeof req);
+    strncpy(req.message, msg, sizeof req.message - 1);
+    sceKernelSendNotificationRequest(0, &req, sizeof req, 0);
+}
+
+#define SCR_W PCC_SCR_W
+#define SCR_H PCC_SCR_H
+
+/* The font ships inside the installed homebrew folder. */
+#define FONT_PATH PCC_DIR "/font.ttf"
+
+/* DualSense button indices (SDL ps5 joystick btn_map order). */
+#define BTN_CROSS     0
+#define BTN_CIRCLE    1
+#define BTN_SQUARE    2
+#define BTN_TRIANGLE  3
+#define BTN_L1        9
+#define BTN_R1       10
+#define BTN_DPUP     11
+#define BTN_DPDOWN   12
+#define BTN_DPLEFT   13
+#define BTN_DPRIGHT  14
+
+/* Screens. */
+#define VIEW_MENU     0
+#define VIEW_HOSTS    1
+#define VIEW_SETTINGS 2
+#define VIEW_CLOUD    3
+#define VIEW_ABOUT    4
+
+static const char *MENU[] = {
+    "Remote Play",
+    "Cloud Services",
+    "Settings",
+    "About",
+    "Exit",
+};
+#define NITEMS ((int)(sizeof(MENU) / sizeof(MENU[0])))
+
+/* Settings rows = the stream profile rows plus the Account ID row. */
+#define SET_ROWS (PCC_SETTINGS_ROWS + 1)
+#define SET_ROW_ACCOUNT PCC_SETTINGS_ROWS
+
+static const char *CLOUD_TEXT[] = {
+    "Remote Play (PS5 / PS4 on your LAN)        active - use the Remote Play menu",
+    "",
+    "PlayStation Plus cloud streaming           not implemented",
+    "Steam Remote Play / Steam Link             not implemented",
+    "Xbox Cloud Gaming                          not implemented",
+    "",
+    "Each of these is a pluggable backend behind one UI. Only the Remote Play",
+    "backend exists today; the others are planned, not hidden behind a flag.",
+    "",
+    "Circle: back",
+};
+#define NCLOUD ((int)(sizeof(CLOUD_TEXT) / sizeof(CLOUD_TEXT[0])))
+
+static const char *ABOUT_TEXT[] = {
+    "PCC - Player Cloud Connect   v" PCC_VERSION,
+    "",
+    "An original PS5 homebrew game-streaming client. Games run on hardware you",
+    "own; only video and audio come down, and your controller input goes up.",
+    "Nothing is downloaded, decrypted or installed on this console.",
+    "",
+    "Protocol engine: libchiaki (open source Remote Play implementation).",
+    "Video decode is software (libavcodec) - the PS5 hardware decoder is not",
+    "wired up yet, so 1080p60 HEVC is demanding. Lower it in Settings if the",
+    "picture stutters.",
+    "",
+    "Not affiliated with, endorsed by or sponsored by Sony Interactive",
+    "Entertainment. No DRM circumvention; no copy of any game is made.",
+    "",
+    "Circle: back",
+};
+#define NABOUT ((int)(sizeof(ABOUT_TEXT) / sizeof(ABOUT_TEXT[0])))
+
+static SDL_Joystick *open_first_joystick(void)
+{
+    int n = SDL_NumJoysticks();
+    for (int i = 0; i < n; i++) {
+        SDL_Joystick *j = SDL_JoystickOpen(i);
+        if (j) {
+            return j;
+        }
+    }
+    return NULL;
+}
+
+static void free_surfaces(SDL_Surface **arr, int n)
+{
+    for (int i = 0; i < n; i++) {
+        if (arr[i]) {
+            SDL_FreeSurface(arr[i]);
+            arr[i] = NULL;
+        }
+    }
+}
+
+/* ----- host list -------------------------------------------------------- */
+
+typedef struct host_view {
+    PccHost hosts[PCC_MAX_HOSTS];
+    int n;
+    int sel;
+    SDL_Surface *rows[PCC_MAX_HOSTS];
+    SDL_Surface *hdr;
+    SDL_Surface *result;   /* last action's outcome */
+} HostView;
+
+static void host_view_clear(HostView *hv)
+{
+    free_surfaces(hv->rows, PCC_MAX_HOSTS);
+    if (hv->hdr) {
+        SDL_FreeSurface(hv->hdr);
+        hv->hdr = NULL;
+    }
+}
+
+static void host_view_build_rows(HostView *hv, const PccHostStore *store, TTF_Font *f)
+{
+    free_surfaces(hv->rows, PCC_MAX_HOSTS);
+    for (int i = 0; i < hv->n && i < PCC_MAX_HOSTS; i++) {
+        const PccHost *h = &hv->hosts[i];
+        char line[220];
+        snprintf(line, sizeof line, "%s   %s   %s   %s   %s%s%s",
+                 h->name, h->addr,
+                 h->is_ps5 ? "PS5" : "PS4",
+                 h->ready ? "READY" : "STANDBY",
+                 pcc_hosts_find(store, h) >= 0 ? "paired" : "not paired",
+                 h->app[0] ? "   " : "", h->app);
+        hv->rows[i] = pcc_ui_render(f, line);
+    }
+}
+
+static void host_view_scan(HostView *hv, ChiakiLog *log, const PccHostStore *store,
+                           SDL_Window *win, SDL_Surface *titleTx, TTF_Font *f)
+{
+    pcc_ui_busy(win, titleTx, f, "Scanning for consoles...");
+    pcc_notify("PCC: scanning for consoles...");
+
+    host_view_clear(hv);
+    hv->n = pcc_discover(log, hv->hosts, PCC_MAX_HOSTS, 3000);
+
+    char hdr[160];
+    if (hv->n < 0) {
+        hv->n = 0;
+        snprintf(hdr, sizeof hdr, "Discovery failed to start");
+    } else {
+        snprintf(hdr, sizeof hdr,
+                 "Found %d   Cross: stream   Square: pair   Triangle: wake   R1: rescan   Circle: back",
+                 hv->n);
+    }
+    hv->hdr = pcc_ui_render(f, hdr);
+    host_view_build_rows(hv, store, f);
+    hv->sel = 0;
+
+    char m[96];
+    snprintf(m, sizeof m, "PCC: found %d console(s)", hv->n);
+    pcc_notify(m);
+}
+
+/* ----- settings screen -------------------------------------------------- */
+
+static void settings_build_rows(const PccSettings *set, TTF_Font *f,
+                                SDL_Surface **labels, SDL_Surface **values)
+{
+    free_surfaces(labels, SET_ROWS);
+    free_surfaces(values, SET_ROWS);
+    for (int i = 0; i < PCC_SETTINGS_ROWS; i++) {
+        char v[64];
+        pcc_settings_row_value(set, i, v, sizeof v);
+        labels[i] = pcc_ui_render(f, pcc_settings_row_label(i));
+        values[i] = pcc_ui_render(f, v);
+    }
+    labels[SET_ROW_ACCOUNT] = pcc_ui_render(f, "PSN Account ID");
+    /* Shown masked on purpose: this screen can end up on a stream. */
+    values[SET_ROW_ACCOUNT] = pcc_ui_render(f,
+        set->account_id[0] ? "set (Cross to change)" : "not set (Cross to enter)");
+}
+
+int main(void)
+{
+    printf("[PCC] v%s starting\n", PCC_VERSION);
+
+    char chiaki_status[96];
+    ChiakiLog chiaki_log_obj;
+    chiaki_log_init(&chiaki_log_obj,
+                    CHIAKI_LOG_INFO | CHIAKI_LOG_WARNING | CHIAKI_LOG_ERROR,
+                    chiaki_log_cb_print, NULL);
+    {
+        ChiakiErrorCode cerr = chiaki_lib_init();
+        snprintf(chiaki_status, sizeof chiaki_status, "Streaming engine: %s",
+                 cerr == CHIAKI_ERR_SUCCESS ? "chiaki ready" : chiaki_error_string(cerr));
+        printf("[PCC] chiaki_lib_init: %s\n", chiaki_error_string(cerr));
+    }
+
+    PccSettings set;
+    pcc_settings_load(&set);
+
+    PccHostStore store;
+    pcc_hosts_load(&store);
+    printf("[PCC] settings: %dp%d codec=%s bitrate=%d | registered hosts: %d\n",
+           set.res, set.fps, set.codec ? "H265" : "H264", set.bitrate, store.count);
+
+    SDL_SetMainReady();
+    setenv("SDL_VIDEODRIVER", "ps5", 1);
+    setenv("SDL_AUDIODRIVER", "ps5", 1);
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO) != 0) {
+        printf("[PCC] SDL_Init failed: %s\n", SDL_GetError());
+        pcc_notify("PCC: SDL_Init failed");
+        return 1;
+    }
+
+    SDL_Window *win = SDL_CreateWindow("PCC",
+                                       SDL_WINDOWPOS_UNDEFINED,
+                                       SDL_WINDOWPOS_UNDEFINED,
+                                       SCR_W, SCR_H, 0);
+    if (!win) {
+        printf("[PCC] SDL_CreateWindow failed: %s\n", SDL_GetError());
+        pcc_notify("PCC: CreateWindow failed");
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_Surface *s = SDL_GetWindowSurface(win);
+    if (!s) {
+        printf("[PCC] SDL_GetWindowSurface failed: %s\n", SDL_GetError());
+        pcc_notify("PCC: GetWindowSurface failed");
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 1;
+    }
+
+    /* Text: load the bundled font. If anything fails we fall back to glyph
+     * blocks so the menu still works. */
+    int have_text = 0;
+    TTF_Font *fItem = NULL;    /* 40px: menu rows, host rows, prompts */
+    TTF_Font *fSmall = NULL;   /* 24px: stats overlay, body text */
+    SDL_Surface *titleTx = NULL;
+    SDL_Surface *chiakiTx = NULL;
+    SDL_Surface *labelTx[NITEMS];
+    SDL_Surface *setLabelTx[SET_ROWS];
+    SDL_Surface *setValueTx[SET_ROWS];
+    SDL_Surface *cloudTx[NCLOUD];
+    SDL_Surface *aboutTx[NABOUT];
+    memset(labelTx, 0, sizeof labelTx);
+    memset(setLabelTx, 0, sizeof setLabelTx);
+    memset(setValueTx, 0, sizeof setValueTx);
+    memset(cloudTx, 0, sizeof cloudTx);
+    memset(aboutTx, 0, sizeof aboutTx);
+
+    if (TTF_Init() == 0) {
+        TTF_Font *fTitle = TTF_OpenFont(FONT_PATH, 46);
+        fItem  = TTF_OpenFont(FONT_PATH, 40);
+        fSmall = TTF_OpenFont(FONT_PATH, 26);
+        if (fTitle && fItem) {
+            titleTx = pcc_ui_render(fTitle, "PCC  -  Player Cloud Connect");
+            for (int i = 0; i < NITEMS; i++) {
+                labelTx[i] = pcc_ui_render(fItem, MENU[i]);
+            }
+            chiakiTx = pcc_ui_render(fItem, chiaki_status);
+            have_text = 1;
+        }
+        if (fTitle) {
+            TTF_CloseFont(fTitle);
+        }
+        if (fSmall) {
+            for (int i = 0; i < NCLOUD; i++) {
+                cloudTx[i] = pcc_ui_render(fSmall, CLOUD_TEXT[i]);
+            }
+            for (int i = 0; i < NABOUT; i++) {
+                aboutTx[i] = pcc_ui_render(fSmall, ABOUT_TEXT[i]);
+            }
+        }
+    }
+    printf("[PCC] text rendering: %s\n", have_text ? "on" : "off (font missing)");
+
+    SDL_Joystick *pad = open_first_joystick();
+    printf("[PCC] joystick: %s\n", pad ? SDL_JoystickName(pad) : "none");
+    pcc_notify(pad
+        ? "PCC ready - D-pad to move, Cross selects"
+        : "PCC ready (no pad found - PS button to exit)");
+
+    /* PCC palette */
+    Uint32 rowOff = SDL_MapRGB(s->format, 0x1b, 0x21, 0x30);
+    Uint32 rowSel = SDL_MapRGB(s->format, 0x1e, 0x88, 0xff);
+    Uint32 accent = SDL_MapRGB(s->format, 0xc8, 0x1b, 0xd8);
+    Uint32 white  = SDL_MapRGB(s->format, 0xff, 0xff, 0xff);
+
+    const int rowW = 900, rowH = 110, gap = 24;
+    const int x = (SCR_W - rowW) / 2;
+    const int y0 = 230;
+
+    int sel = 0;
+    int running = 1;
+    int view = VIEW_MENU;
+    int setSel = 0;
+    int settings_dirty = 0;
+
+    HostView hv;
+    memset(&hv, 0, sizeof hv);
+
+    while (running) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) {
+                running = 0;
+                continue;
+            }
+            if (e.type == SDL_JOYDEVICEADDED && !pad) {
+                pad = open_first_joystick();
+                continue;
+            }
+            if (e.type != SDL_JOYBUTTONDOWN) {
+                continue;
+            }
+
+            int b = e.jbutton.button;
+
+            /* ---- main menu ---- */
+            if (view == VIEW_MENU) {
+                if (b == BTN_DPUP) {
+                    sel = (sel - 1 + NITEMS) % NITEMS;
+                } else if (b == BTN_DPDOWN) {
+                    sel = (sel + 1) % NITEMS;
+                } else if (b == BTN_CROSS) {
+                    if (sel == 0) {
+                        host_view_scan(&hv, &chiaki_log_obj, &store, win, titleTx, fItem);
+                        if (hv.result) {
+                            SDL_FreeSurface(hv.result);
+                            hv.result = NULL;
+                        }
+                        view = VIEW_HOSTS;
+                    } else if (sel == 1) {
+                        view = VIEW_CLOUD;
+                    } else if (sel == 2) {
+                        setSel = 0;
+                        settings_build_rows(&set, fItem, setLabelTx, setValueTx);
+                        view = VIEW_SETTINGS;
+                    } else if (sel == 3) {
+                        view = VIEW_ABOUT;
+                    } else if (sel == NITEMS - 1) {
+                        running = 0;
+                    }
+                } else if (b == BTN_CIRCLE) {
+                    running = 0;
+                }
+                continue;
+            }
+
+            /* ---- Remote Play host list ---- */
+            if (view == VIEW_HOSTS) {
+                if (b == BTN_DPUP && hv.n > 0) {
+                    hv.sel = (hv.sel - 1 + hv.n) % hv.n;
+                } else if (b == BTN_DPDOWN && hv.n > 0) {
+                    hv.sel = (hv.sel + 1) % hv.n;
+                } else if (b == BTN_R1) {
+                    host_view_scan(&hv, &chiaki_log_obj, &store, win, titleTx, fItem);
+                } else if (b == BTN_CIRCLE) {
+                    host_view_clear(&hv);
+                    if (hv.result) {
+                        SDL_FreeSurface(hv.result);
+                        hv.result = NULL;
+                    }
+                    view = VIEW_MENU;
+                } else if (b == BTN_CROSS && hv.n > 0) {
+                    PccHost *h = &hv.hosts[hv.sel];
+                    int at = pcc_hosts_find(&store, h);
+                    char st[200] = { 0 };
+                    if (at < 0) {
+                        snprintf(st, sizeof st, "'%s' isn't paired yet - press Square", h->name);
+                    } else {
+                        pcc_ui_busy(win, titleTx, fItem,
+                                    "Connecting...  (hold L1+R1+Touchpad to leave the stream)");
+                        pcc_notify("PCC: connecting... hold L1+R1+Touchpad to exit");
+                        PccStreamUi sui = { win, pad, fItem, fSmall, titleTx };
+                        pcc_session_stream(&chiaki_log_obj, h, &store.e[at], &set,
+                                           &sui, st, sizeof st);
+                        /* The stream owned the window surface; refetch it. */
+                        s = SDL_GetWindowSurface(win);
+                    }
+                    if (hv.result) {
+                        SDL_FreeSurface(hv.result);
+                    }
+                    hv.result = pcc_ui_render(fItem, st);
+                    pcc_notify(st);
+                } else if (b == BTN_SQUARE && hv.n > 0) {
+                    PccHost *h = &hv.hosts[hv.sel];
+                    char st[200] = { 0 };
+                    if (!set.account_id[0]) {
+                        /* Pairing needs the Account ID; ask for it here rather
+                         * than sending the user back to Settings. */
+                        char acc[64] = { 0 };
+                        if (pcc_ui_entry(win, fItem, titleTx,
+                                         "Your PSN Account ID (base64, from your PSN profile)",
+                                         PCC_CHARSET_BASE64, 24, acc, sizeof acc) && acc[0]) {
+                            snprintf(set.account_id, sizeof set.account_id, "%s", acc);
+                            pcc_settings_save(&set);
+                        }
+                    }
+                    char pin[16] = { 0 };
+                    if (!set.account_id[0]) {
+                        snprintf(st, sizeof st, "Pairing needs your PSN Account ID");
+                    } else if (!pcc_ui_entry(win, fItem, titleTx,
+                                             "Link Device PIN from the host console",
+                                             PCC_CHARSET_DIGITS, 8, pin, sizeof pin)
+                               || !pin[0]) {
+                        snprintf(st, sizeof st, "Pairing cancelled");
+                    } else {
+                        pcc_ui_busy(win, titleTx, fItem, "Pairing with the console...");
+                        pcc_notify("PCC: pairing...");
+                        ChiakiRegisteredHost rh;
+                        if (pcc_register(&chiaki_log_obj, h, set.account_id,
+                                         (uint32_t)strtoul(pin, NULL, 10),
+                                         &rh, st, sizeof st) == 0) {
+                            if (pcc_hosts_put(&store, &rh, h->is_ps5) < 0) {
+                                snprintf(st, sizeof st,
+                                         "Paired, but the host list is full (max %d)",
+                                         PCC_HOSTS_MAX);
+                            } else if (pcc_hosts_save(&store) != 0) {
+                                snprintf(st, sizeof st, "Paired, but hosts.dat could not be written");
+                            }
+                            host_view_build_rows(&hv, &store, fItem);
+                        }
+                    }
+                    if (hv.result) {
+                        SDL_FreeSurface(hv.result);
+                    }
+                    hv.result = pcc_ui_render(fItem, st);
+                    pcc_notify(st);
+                } else if (b == BTN_TRIANGLE && hv.n > 0) {
+                    PccHost *h = &hv.hosts[hv.sel];
+                    int at = pcc_hosts_find(&store, h);
+                    char st[200] = { 0 };
+                    if (at < 0) {
+                        snprintf(st, sizeof st, "Pair '%s' first - wake needs its key", h->name);
+                    } else {
+                        pcc_wake(&chiaki_log_obj, h, pcc_hosts_credential(&store.e[at]),
+                                 st, sizeof st);
+                    }
+                    if (hv.result) {
+                        SDL_FreeSurface(hv.result);
+                    }
+                    hv.result = pcc_ui_render(fItem, st);
+                    pcc_notify(st);
+                }
+                continue;
+            }
+
+            /* ---- settings ---- */
+            if (view == VIEW_SETTINGS) {
+                if (b == BTN_DPUP) {
+                    setSel = (setSel - 1 + SET_ROWS) % SET_ROWS;
+                } else if (b == BTN_DPDOWN) {
+                    setSel = (setSel + 1) % SET_ROWS;
+                } else if (b == BTN_DPLEFT || b == BTN_DPRIGHT
+                           || (b == BTN_CROSS && setSel != SET_ROW_ACCOUNT)) {
+                    pcc_settings_cycle(&set, setSel, (b == BTN_DPLEFT) ? -1 : 1);
+                    settings_dirty = 1;
+                    settings_build_rows(&set, fItem, setLabelTx, setValueTx);
+                } else if (b == BTN_CROSS && setSel == SET_ROW_ACCOUNT) {
+                    char acc[64] = { 0 };
+                    snprintf(acc, sizeof acc, "%s", set.account_id);
+                    if (pcc_ui_entry(win, fItem, titleTx,
+                                     "Your PSN Account ID (base64, from your PSN profile)",
+                                     PCC_CHARSET_BASE64, 24, acc, sizeof acc)) {
+                        snprintf(set.account_id, sizeof set.account_id, "%s", acc);
+                        settings_dirty = 1;
+                        settings_build_rows(&set, fItem, setLabelTx, setValueTx);
+                    }
+                } else if (b == BTN_CIRCLE) {
+                    if (settings_dirty) {
+                        pcc_notify(pcc_settings_save(&set) == 0
+                                   ? "PCC: settings saved"
+                                   : "PCC: could not write settings.cfg");
+                        settings_dirty = 0;
+                    }
+                    view = VIEW_MENU;
+                }
+                continue;
+            }
+
+            /* ---- cloud services / about ---- */
+            if (b == BTN_CIRCLE || b == BTN_CROSS) {
+                view = VIEW_MENU;
+            }
+        }
+
+        if (!running) {
+            break;
+        }
+
+        pcc_ui_header(s, titleTx);
+
+        if (view == VIEW_MENU) {
+            for (int i = 0; i < NITEMS; i++) {
+                int y = y0 + i * (rowH + gap);
+                SDL_Rect row = { x, y, rowW, rowH };
+                SDL_FillRect(s, &row, (i == sel) ? rowSel : rowOff);
+
+                if (i == sel) {
+                    SDL_Rect mark = { x - 28, y, 14, rowH };
+                    SDL_FillRect(s, &mark, accent);
+                    SDL_Rect t = { x, y, rowW, 4 };
+                    SDL_Rect bo = { x, y + rowH - 4, rowW, 4 };
+                    SDL_Rect l = { x, y, 4, rowH };
+                    SDL_Rect r = { x + rowW - 4, y, 4, rowH };
+                    SDL_FillRect(s, &t, white);
+                    SDL_FillRect(s, &bo, white);
+                    SDL_FillRect(s, &l, white);
+                    SDL_FillRect(s, &r, white);
+                }
+
+                if (have_text && labelTx[i]) {
+                    pcc_ui_blit(s, labelTx[i], x + 40, y + (rowH - labelTx[i]->h) / 2);
+                } else {
+                    SDL_Rect glyph = { x + 40, y + rowH / 2 - 22, 44, 44 };
+                    SDL_FillRect(s, &glyph, (i == sel) ? white : accent);
+                }
+            }
+            if (chiakiTx) {
+                pcc_ui_blit(s, chiakiTx, (SCR_W - chiakiTx->w) / 2, SCR_H - 90);
+            }
+        } else if (view == VIEW_HOSTS) {
+            pcc_ui_blit(s, hv.hdr, x - 180, y0 - 40);
+            for (int i = 0; i < hv.n; i++) {
+                int y = y0 + 60 + i * 70;
+                if (i == hv.sel) {
+                    SDL_Rect hiRow = { x - 192, y - 6, rowW + 384, 60 };
+                    SDL_FillRect(s, &hiRow, rowSel);
+                }
+                SDL_Rect marker = { x - 208, y, 14, 48 };
+                SDL_FillRect(s, &marker, hv.hosts[i].ready ? white : accent);
+                pcc_ui_blit(s, hv.rows[i], x - 180, y);
+            }
+            if (hv.n == 0) {
+                SDL_Surface *none = pcc_ui_render(fItem,
+                    "No consoles answered. Check both are on the same network, then press R1.");
+                if (none) {
+                    pcc_ui_blit(s, none, (SCR_W - none->w) / 2, y0 + 120);
+                    SDL_FreeSurface(none);
+                }
+            }
+            pcc_ui_blit(s, hv.result, x - 180, SCR_H - 140);
+        } else if (view == VIEW_SETTINGS) {
+            for (int i = 0; i < SET_ROWS; i++) {
+                int y = y0 + i * 92;
+                SDL_Rect row = { x - 180, y, rowW + 360, 76 };
+                SDL_FillRect(s, &row, (i == setSel) ? rowSel : rowOff);
+                if (i == setSel) {
+                    SDL_Rect mark = { x - 208, y, 14, 76 };
+                    SDL_FillRect(s, &mark, accent);
+                }
+                pcc_ui_blit(s, setLabelTx[i], x - 150,
+                            y + (76 - (setLabelTx[i] ? setLabelTx[i]->h : 0)) / 2);
+                if (setValueTx[i]) {
+                    pcc_ui_blit(s, setValueTx[i], x + rowW + 150 - setValueTx[i]->w,
+                                y + (76 - setValueTx[i]->h) / 2);
+                }
+            }
+            SDL_Surface *hint = pcc_ui_render(fSmall,
+                "Left/Right: change   Cross: change or enter   Circle: save and go back");
+            if (hint) {
+                pcc_ui_blit(s, hint, (SCR_W - hint->w) / 2, SCR_H - 110);
+                SDL_FreeSurface(hint);
+            }
+        } else if (view == VIEW_CLOUD) {
+            for (int i = 0; i < NCLOUD; i++) {
+                pcc_ui_blit(s, cloudTx[i], 200, 220 + i * 46);
+            }
+        } else if (view == VIEW_ABOUT) {
+            for (int i = 0; i < NABOUT; i++) {
+                pcc_ui_blit(s, aboutTx[i], 200, 200 + i * 46);
+            }
+        }
+
+        SDL_UpdateWindowSurface(win);
+        SDL_Delay(16);
+    }
+
+    if (settings_dirty) {
+        pcc_settings_save(&set);
+    }
+
+    if (titleTx) SDL_FreeSurface(titleTx);
+    if (chiakiTx) SDL_FreeSurface(chiakiTx);
+    free_surfaces(labelTx, NITEMS);
+    free_surfaces(setLabelTx, SET_ROWS);
+    free_surfaces(setValueTx, SET_ROWS);
+    free_surfaces(cloudTx, NCLOUD);
+    free_surfaces(aboutTx, NABOUT);
+    host_view_clear(&hv);
+    if (hv.result) SDL_FreeSurface(hv.result);
+    if (fItem) TTF_CloseFont(fItem);
+    if (fSmall) TTF_CloseFont(fSmall);
+    if (have_text) TTF_Quit();
+    if (pad) SDL_JoystickClose(pad);
+    pcc_notify("PCC: closed");
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    printf("[PCC] exit\n");
+    return 0;
+}

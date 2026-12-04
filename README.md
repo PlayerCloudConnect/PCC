@@ -1,0 +1,134 @@
+# PCC — Player Cloud Connect
+
+An original PS5 homebrew **game-streaming client** for jailbroken consoles.
+
+Stream games to a jailbroken PS5 **without installing anything locally** — the
+game runs on hardware you own (another PS5 or a PC) and only video/audio come
+down while your controller input goes up. Nothing is downloaded, decrypted, or
+installed on the jailbroken box, so there's no storage pressure and the
+old-firmware install lock doesn't matter: the game isn't running on this console.
+
+> This is a clean-room **original application**. It is not a fork of any existing
+> homebrew app. It links an open-source protocol engine as a library (see below)
+> rather than reimplementing Sony's streaming protocol by hand.
+
+## Why streaming (the design principle)
+
+Three problems this solves, and why streaming is the right shape for each:
+
+| Problem | Why streaming fixes it |
+|---|---|
+| Library won't fit on console storage | Nothing is stored — the whole catalog is one menu away |
+| Jailbroken console stuck on old firmware, can't install | The game runs on the *source* hardware, not this console — firmware is irrelevant |
+| Want access to games you own | No local copy is ever made, so there's no license/redistribution question at all |
+
+## Architecture
+
+```
+  ┌──────────────────────────┐          Remote Play protocol          ┌───────────────────────┐
+  │  Source you own          │  ───────── (video down, input up) ───► │  Jailbroken PS5       │
+  │  • a retail PS5, or      │                                        │  running PCC          │
+  │  • a PC running the host │ ◄───────── controller input ────────── │  (this app)           │
+  └──────────────────────────┘                                        └───────────────────────┘
+```
+
+- **Primary mode: Remote Play** — stream from a PS5/PC you own. Covers all your
+  games. Lowest risk. This is the spine of the app.
+- **Cloud services (modular, added over time):** PlayStation (PS Plus Premium /
+  PS Remote Play) first, then **Steam** (Steam Link / Remote Play) and **Xbox
+  Cloud Gaming** — each a pluggable backend behind one "Player Cloud Connect" UI.
+  The brand and the mark are service-agnostic on purpose.
+
+## Tech stack
+
+- **Toolchain:** `ps5-payload-dev/sdk` (clang/LLVM-18) → builds an ELF payload.
+- **Runtime on console:** launched by `websrv` from `/data/homebrew/PCC/`
+  (`ps5-payload-elfldr` on port 9021 only suits non-graphical test payloads);
+  packaged for the Prospero Homebrew Store for release.
+- **Protocol engine:** libchiaki (the open-source Remote Play implementation),
+  linked as a library. We write the app; it speaks the protocol.
+- **Video:** **software decode** — libavcodec (H.264/H.265) via chiaki's
+  ffmpeg decoder, converted and scaled to the display with libswscale. The PS5
+  hardware decoder (VideoDec2) is *not* wired up yet; it is the next real
+  performance step, which is why resolution / codec / bitrate are user settings.
+- **Audio:** Opus decode (chiaki) → SDL audio queue, with the queue capped so
+  latency can't drift upward.
+- **Input:** ScePad read directly (`pcc_input.c`) so the whole DualSense goes
+  up: buttons, analog triggers, sticks, both touchpad contacts with stable
+  touch ids, and gyro / accelerometer / orientation. Rumble and lightbar
+  commands coming back from the host are applied to the local pad. SDL's
+  joystick view of the pad is the fallback (buttons and axes only).
+  Share and PS aren't in the console's ScePad button set, so **L1+R1+Options**
+  stands in for the PS button.
+- **UI:** SDL2 software framebuffer at 1920×1080 with SDL2_ttf text (no GL).
+
+## Status
+
+Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
+consoles on the LAN, pairs with them, and streams live video + audio with full
+controller feedback. Current version: **1.1.0**.
+
+| Done | |
+|---|---|
+| Toolchain + skeleton | SDK build → ELF → on-console launch via websrv |
+| UI | menu, host list, settings, about, on-screen character entry |
+| Discovery | PS4 + PS5 SRCH broadcast, console name / IP / state / running app |
+| Pairing | Link Device PIN typed on screen; several consoles remembered |
+| Wake | wakeup packet to a console in rest mode |
+| Stream | H.264/H.265 software decode + display, Opus audio out |
+| Input | full DualSense up (touchpad + motion), rumble + lightbar down |
+| Settings | resolution, fps, codec, bitrate, stats overlay, pad feedback |
+
+**Next, in order of payoff**
+
+1. **Hardware decode (VideoDec2).** The software path is the ceiling on
+   1080p60 HEVC; everything else is secondary to this.
+2. **Audio/video sync.** Frames are presented as they decode; there is no
+   presentation clock yet.
+3. **Cloud backends.** PS Plus cloud, then Steam and Xbox Cloud, each behind
+   the same UI. The Cloud Services screen says plainly that none exist yet.
+4. **Store packaging polish** for the Prospero Homebrew Store release.
+
+## Using it
+
+Install by extracting `dist/PCC-<version>.zip` into `/data/homebrew/` on the
+jailbroken console, then launch **PCC** from websrv.
+
+First run, once per host console:
+
+1. On the **host** console: Settings → System → Remote Play → Link Device,
+   which shows an 8-digit PIN.
+2. In PCC: **Remote Play** → the host → **Square** (pair). PCC asks for your
+   PSN Account ID (base64, once — it is saved in `settings.cfg`) and then the
+   PIN, both typed with the D-pad.
+3. **Cross** streams. **Triangle** wakes a console that shows STANDBY.
+   **R1** rescans.
+
+In the stream:
+
+| Hold | |
+|---|---|
+| L1 + R1 + Touchpad | leave the stream |
+| L1 + R1 + Options | PS button (host home screen) |
+
+Files PCC keeps in `/data/homebrew/PCC/`: `settings.cfg` (plain text,
+hand-editable) and `hosts.dat` (pairing records). A `registered.dat` from an
+older build is imported automatically the first time.
+
+## Privacy & credentials
+
+- **No credentials ever live in this repo.** No PSN password, NPSSO, token or
+  account ID is committed or hard-coded.
+- PSN sign-in / Remote Play registration is performed **by the user**: the PIN
+  comes from the host console's own screen and is typed into PCC on the TV.
+- The Account ID is stored only in `settings.cfg` on the console, and the
+  Settings screen shows it as "set" rather than printing it — that screen can
+  end up on a stream.
+- `.gitignore` excludes build output and any local config/token files.
+
+## Legal posture
+
+- Original, unofficial project. Not affiliated with, endorsed by, or sponsored by
+  Sony Interactive Entertainment.
+- Streams content the user is entitled to, from hardware the user owns. Performs
+  no DRM circumvention and creates no redistributable copy of any game.

@@ -1,0 +1,180 @@
+/* PCC persisted settings — see pcc_settings.h. */
+#include "pcc_settings.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#define SETTINGS_PATH PCC_DIR "/settings.cfg"
+
+void pcc_settings_defaults(PccSettings *s)
+{
+    memset(s, 0, sizeof *s);
+    s->res        = 1080;
+    s->fps        = 60;
+    s->codec      = 1;       /* H265: fewer artifacts per bit than H264 */
+    s->bitrate    = 30000;
+    s->show_stats = 0;
+    s->dualsense  = 1;
+}
+
+/* Trim trailing CR/LF/space/tab in place. */
+static void rtrim(char *s)
+{
+    size_t n = strlen(s);
+    while (n > 0) {
+        char c = s[n - 1];
+        if (c == '\n' || c == '\r' || c == ' ' || c == '\t') {
+            s[--n] = '\0';
+        } else {
+            break;
+        }
+    }
+}
+
+int pcc_settings_load(PccSettings *s)
+{
+    pcc_settings_defaults(s);
+
+    FILE *f = fopen(SETTINGS_PATH, "r");
+    if (!f) {
+        return -1;
+    }
+    char line[160];
+    while (fgets(line, sizeof line, f)) {
+        rtrim(line);
+        if (line[0] == '#' || line[0] == '\0') {
+            continue;
+        }
+        char *eq = strchr(line, '=');
+        if (!eq) {
+            continue;
+        }
+        *eq = '\0';
+        const char *k = line;
+        const char *v = eq + 1;
+
+        if (strcmp(k, "res") == 0)             s->res = atoi(v);
+        else if (strcmp(k, "fps") == 0)        s->fps = atoi(v);
+        else if (strcmp(k, "codec") == 0)      s->codec = atoi(v);
+        else if (strcmp(k, "bitrate") == 0)    s->bitrate = atoi(v);
+        else if (strcmp(k, "show_stats") == 0) s->show_stats = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "dualsense") == 0)  s->dualsense = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "account_id") == 0) {
+            snprintf(s->account_id, sizeof s->account_id, "%s", v);
+        }
+    }
+    fclose(f);
+
+    /* Clamp anything hand-edited into range. */
+    if (s->res != 360 && s->res != 540 && s->res != 720 && s->res != 1080) {
+        s->res = 1080;
+    }
+    if (s->fps != 30 && s->fps != 60) {
+        s->fps = 60;
+    }
+    if (s->codec != 0 && s->codec != 1) {
+        s->codec = 1;
+    }
+    if (s->bitrate < 0 || s->bitrate > 100000) {
+        s->bitrate = 0;
+    }
+    return 0;
+}
+
+int pcc_settings_save(const PccSettings *s)
+{
+    FILE *f = fopen(SETTINGS_PATH, "w");
+    if (!f) {
+        return -1;
+    }
+    fprintf(f, "# PCC settings - edit by hand at your own risk\n");
+    fprintf(f, "res=%d\n",        s->res);
+    fprintf(f, "fps=%d\n",        s->fps);
+    fprintf(f, "codec=%d\n",      s->codec);
+    fprintf(f, "bitrate=%d\n",    s->bitrate);
+    fprintf(f, "show_stats=%d\n", s->show_stats);
+    fprintf(f, "dualsense=%d\n",  s->dualsense);
+    fprintf(f, "account_id=%s\n", s->account_id);
+    fclose(f);
+    return 0;
+}
+
+/* ----- Settings screen rows ---------------------------------------------- */
+
+static const char *ROW_LABELS[PCC_SETTINGS_ROWS] = {
+    "Resolution",
+    "Frame rate",
+    "Codec",
+    "Bitrate",
+    "Stream stats overlay",
+    "Rumble + lightbar",
+};
+
+const char *pcc_settings_row_label(int i)
+{
+    if (i < 0 || i >= PCC_SETTINGS_ROWS) {
+        return "";
+    }
+    return ROW_LABELS[i];
+}
+
+void pcc_settings_row_value(const PccSettings *s, int i, char *buf, int bufsz)
+{
+    switch (i) {
+    case 0: snprintf(buf, bufsz, "%dp", s->res); break;
+    case 1: snprintf(buf, bufsz, "%d fps", s->fps); break;
+    case 2: snprintf(buf, bufsz, "%s", s->codec ? "H265 (HEVC)" : "H264"); break;
+    case 3:
+        if (s->bitrate > 0) snprintf(buf, bufsz, "%d kbps", s->bitrate);
+        else                snprintf(buf, bufsz, "auto (preset)");
+        break;
+    case 4: snprintf(buf, bufsz, "%s", s->show_stats ? "on" : "off"); break;
+    case 5: snprintf(buf, bufsz, "%s", s->dualsense ? "on" : "off"); break;
+    default: snprintf(buf, bufsz, " "); break;
+    }
+}
+
+void pcc_settings_cycle(PccSettings *s, int i, int dir)
+{
+    static const int RES[4] = { 360, 540, 720, 1080 };
+
+    switch (i) {
+    case 0: {
+        int at = 3;
+        for (int k = 0; k < 4; k++) {
+            if (RES[k] == s->res) {
+                at = k;
+            }
+        }
+        at = (at + dir + 4) % 4;
+        s->res = RES[at];
+        break;
+    }
+    case 1:
+        s->fps = (s->fps == 60) ? 30 : 60;
+        break;
+    case 2:
+        s->codec = s->codec ? 0 : 1;
+        break;
+    case 3:
+        /* 0 (auto), then 5000..60000 in 5 Mbps steps. */
+        if (dir >= 0) {
+            s->bitrate = (s->bitrate == 0) ? 5000 : s->bitrate + 5000;
+            if (s->bitrate > 60000) {
+                s->bitrate = 0;
+            }
+        } else {
+            s->bitrate = (s->bitrate <= 5000) ? 0 : s->bitrate - 5000;
+        }
+        break;
+    case 4:
+        s->show_stats = !s->show_stats;
+        break;
+    case 5:
+        s->dualsense = !s->dualsense;
+        break;
+    default:
+        break;
+    }
+}

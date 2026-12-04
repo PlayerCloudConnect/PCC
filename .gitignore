@@ -1,0 +1,28 @@
+# Build output
+*.elf
+*.o
+*.a
+build/
+bin/
+dist/
+*.log
+
+# Local config / anything that could hold account data — NEVER commit
+settings.json
+settings.cfg
+catalog.json
+hosts.dat
+registered.dat
+account_id.txt
+pin.txt
+*.token
+*.npsso
+secrets.*
+config.local.*
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

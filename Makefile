@@ -1,0 +1,112 @@
+# PCC - Player Cloud Connect : PS5 payload build
+# Modeled on the ps5-payload-dev SDK sample Makefile.
+
+PS5_HOST ?= ps5
+PS5_PORT ?= 9021
+
+ifdef PS5_PAYLOAD_SDK
+    include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+else
+    $(error PS5_PAYLOAD_SDK is undefined)
+endif
+
+ELF := pcc.elf
+
+# Distribution identity (also in sce_sys/param.json). TITLEID: 4 upper + 5 digits.
+TITLEID := KEEP00001
+VERSION := 1.1.0
+
+# Homebrew tree where we installed SDL2 (from scripts/build-libs.sh).
+HB := $(PS5_PAYLOAD_SDK)/target/user/homebrew
+
+# --- Phase 3: chiaki streaming engine (libchiaki.a built by scripts/build-chiaki.sh) ---
+CHIAKI_ROOT := $(HOME)/pcc-chiaki
+CHIAKI_BUILD := $(CHIAKI_ROOT)/build/chiaki
+# Engine + its bundled statics (order-independent: wrapped in a link group below).
+CHIAKI_ARCHIVES := \
+    $(CHIAKI_BUILD)/lib/libchiaki.a \
+    $(CHIAKI_BUILD)/third-party/nanopb/libprotobuf-nanopb.a \
+    $(CHIAKI_BUILD)/third-party/libjerasure.a \
+    $(CHIAKI_BUILD)/third-party/libgf_complete.a \
+    $(CHIAKI_BUILD)/_deps/miniupnpc-build/libminiupnpc.a
+# chiaki public headers (source tree) + the build-generated chiaki/config.h.
+CHIAKI_INC := -I$(CHIAKI_ROOT)/chiaki-ngc/lib/include -I$(CHIAKI_BUILD)/lib/include
+# Transitive deps (curl/openssl/opus/json-c + nghttp2/zlib/zstd/...) via pkg-config.
+CHIAKI_DEP_LIBS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --static --libs libcurl openssl opus json-c libevent_core libevent_extra libevent_pthreads)
+
+# --- Phase 4: FFmpeg software video decode (libavcodec) ---
+# chiaki ships src/ffmpegdecoder.c (built OFF in the lib); we compile that one
+# file into PCC and link ffmpeg. --static --libs pulls the transitive codec deps
+# (x264/lzma/iconv/z). The decoder turns chiaki's encoded samples into AVFrames.
+FFDEC_SRC := $(CHIAKI_ROOT)/chiaki-ngc/lib/src/ffmpegdecoder.c
+FFMPEG_LIBS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --static --libs libavcodec libswscale libavutil)
+
+CFLAGS := -Wall -Werror -g
+CFLAGS += -I$(HB)/include -I$(HB)/include/SDL2 -D_REENTRANT -D_THREAD_SAFE
+CFLAGS += $(CHIAKI_INC) -DPCC_ENABLE_CHIAKI
+
+# SDL2_ttf + freetype (text) -> SDL2 core -> libm (openlibm) -> Sce system libs,
+# plus the chiaki engine + its deps. The whole static set is wrapped in a single
+# --start-group/--end-group so inter-archive symbol ordering can't break the link
+# (chiaki <-> curl <-> ssl <-> crypto have cross-references).
+LIBS := -L$(HB)/lib \
+        -Wl,--start-group \
+        $(CHIAKI_ARCHIVES) $(CHIAKI_DEP_LIBS) $(FFMPEG_LIBS) \
+        $(HB)/lib/libSDL2_ttf.a $(HB)/lib/libfreetype.a $(HB)/lib/libSDL2.a \
+        -lm \
+        -lSceSystemService -lSceUserService -lScePad -lSceAudioOut \
+        -lSceVideoOut -lSceKeyboard -lSceImeDialog \
+        -Wl,--end-group
+
+# websrv homebrew package layout: /data/homebrew/PCC/{eboot.elf,sce_sys/icon0.png}
+DIST := dist/PCC
+
+BUILD := build
+SRCS := $(wildcard src/*.c)
+OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
+FFDEC_OBJ := $(BUILD)/ffmpegdecoder.o
+
+all: $(ELF)
+
+# PCC sources: our strict flags (-Wall -Werror).
+$(BUILD)/%.o: src/%.c | $(BUILD)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+# chiaki's ffmpegdecoder.c: third-party, so drop -Werror (keep warnings visible).
+$(FFDEC_OBJ): $(FFDEC_SRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-error -c -o $@ $<
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(ELF): $(OBJS) $(FFDEC_OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ $(LIBS)
+
+clean:
+	rm -f $(ELF)
+	rm -rf dist $(BUILD)
+
+# Assemble the websrv homebrew folder (this is what graphical PCC launches from).
+# We keep the ELF named pcc.elf; homebrew.js points websrv at it (no eboot.elf).
+package: $(ELF)
+	mkdir -p $(DIST)/sce_sys
+	cp $(ELF) $(DIST)/$(ELF)
+	cp homebrew/homebrew.js $(DIST)/homebrew.js
+	cp sce_sys/icon0.png $(DIST)/sce_sys/icon0.png
+	cp sce_sys/param.json $(DIST)/sce_sys/param.json
+	cp assets/font.ttf $(DIST)/font.ttf
+	@echo "packaged -> $(DIST)/ (copy to PS5 /data/homebrew/PCC/)"
+
+# Distributable zip for manual install / a homebrew-store release asset. Contains
+# the PCC/ folder; the user extracts it into /data/homebrew/ (websrv then shows
+# the tile). sha256 is printed for the store catalog record.
+BUNDLE := dist/PCC-$(VERSION).zip
+bundle: package
+	python3 scripts/bundle.py $(DIST) $(BUNDLE)
+	@echo "bundle  -> $(BUNDLE)"
+
+# Non-graphical quick test: inject into elfldr host (SceRedisServer). Good for
+# payloads that only log / notify. Graphical (VideoOut) payloads must instead be
+# launched via websrv (see 'package') or they fail with EAGAIN on direct memory.
+test: $(ELF)
+	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $^
