@@ -215,10 +215,24 @@ static void build_connect_info(const PccHost *host, const PccHostEntry *reg,
     memcpy(info->regist_key, reg->rh.rp_regist_key, sizeof info->regist_key);
     memcpy(info->morning, reg->rh.rp_key, sizeof info->morning);
 
+    /* The Settings screen limits what can be chosen, but it is limited by the
+     * most capable console in the registry. Streaming the PS4 in a mixed
+     * household still has to come down to what a PS4 does: 720p, H264.
+     * chiaki will not do this for us - it sends whatever profile it is given
+     * and leaves the host to refuse or downgrade. */
+    int res = set->res;
+    int codec = set->codec;
+    if (!host->is_ps5) {
+        if (res > 720) {
+            res = 720;
+        }
+        codec = 0;
+    }
+
     chiaki_connect_video_profile_preset(&info->video_profile,
-        res_preset(set->res),
+        res_preset(res),
         (set->fps == 30) ? CHIAKI_VIDEO_FPS_PRESET_30 : CHIAKI_VIDEO_FPS_PRESET_60);
-    info->video_profile.codec = set->codec ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
+    info->video_profile.codec = codec ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
     if (set->bitrate > 0) {
         info->video_profile.bitrate = (unsigned int)set->bitrate;
     }

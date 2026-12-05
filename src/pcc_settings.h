@@ -6,6 +6,8 @@
 #ifndef PCC_SETTINGS_H
 #define PCC_SETTINGS_H
 
+#include "pcc_caps.h"
+
 #define PCC_DIR "/data/homebrew/PCC"
 
 typedef struct pcc_settings {
@@ -33,10 +35,15 @@ int  pcc_settings_save(const PccSettings *s);
 void pcc_settings_sweep_legacy(const PccSettings *s);
 
 /* Human-readable value of row `i` into buf; `nrows` rows exist. Cross/Left/
- * Right on a row calls pcc_settings_cycle(). */
+ * Right on a row calls pcc_settings_cycle(), which steps only through
+ * values `lim` allows (pass NULL for no limits). */
 #define PCC_SETTINGS_ROWS 6
 const char *pcc_settings_row_label(int i);
 void        pcc_settings_row_value(const PccSettings *s, int i, char *buf, int bufsz);
-void        pcc_settings_cycle(PccSettings *s, int i, int dir);
+void        pcc_settings_cycle(PccSettings *s, int i, int dir, const PccLimits *lim);
+
+/* Pull the stored profile down into what `lim` allows. Returns 1 if it had
+ * to change something, so the caller can say so. */
+int         pcc_settings_clamp(PccSettings *s, const PccLimits *lim);
 
 #endif /* PCC_SETTINGS_H */

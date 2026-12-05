@@ -184,28 +184,73 @@ void pcc_settings_row_value(const PccSettings *s, int i, char *buf, int bufsz)
     }
 }
 
-void pcc_settings_cycle(PccSettings *s, int i, int dir)
+int pcc_settings_clamp(PccSettings *s, const PccLimits *lim)
+{
+    int changed = 0;
+
+    if (!lim) {
+        return 0;
+    }
+    if (s->res > lim->max_res) {
+        s->res = lim->max_res;
+        changed = 1;
+    }
+    if (s->fps > lim->max_fps) {
+        s->fps = lim->max_fps;
+        changed = 1;
+    }
+    if (s->codec && !lim->allow_h265) {
+        s->codec = 0;
+        changed = 1;
+    }
+    return changed;
+}
+
+void pcc_settings_cycle(PccSettings *s, int i, int dir, const PccLimits *lim)
 {
     static const int RES[4] = { 360, 540, 720, 1080 };
 
     switch (i) {
     case 0: {
-        int at = 3;
-        for (int k = 0; k < 4; k++) {
+        /* The ladder is ascending and a limit is a ceiling, so the allowed
+         * rungs are a prefix of it: wrap inside that prefix rather than
+         * stepping onto a resolution this display or host cannot show. */
+        int n = 4;
+        if (lim) {
+            n = 0;
+            for (int k = 0; k < 4; k++) {
+                if (pcc_limits_allows_res(lim, RES[k])) {
+                    n++;
+                }
+            }
+            if (n < 1) {
+                n = 1;
+            }
+        }
+        int at = n - 1;
+        for (int k = 0; k < n; k++) {
             if (RES[k] == s->res) {
                 at = k;
             }
         }
-        at = (at + dir + 4) % 4;
+        at = (at + dir + n) % n;
         s->res = RES[at];
         break;
     }
-    case 1:
-        s->fps = (s->fps == 60) ? 30 : 60;
+    case 1: {
+        int want = (s->fps == 60) ? 30 : 60;
+        if (!lim || pcc_limits_allows_fps(lim, want)) {
+            s->fps = want;
+        }
         break;
-    case 2:
-        s->codec = s->codec ? 0 : 1;
+    }
+    case 2: {
+        int want = s->codec ? 0 : 1;
+        if (!lim || pcc_limits_allows_codec(lim, want)) {
+            s->codec = want;
+        }
         break;
+    }
     case 3:
         /* 0 (auto), then 5000..60000 in 5 Mbps steps. */
         if (dir >= 0) {

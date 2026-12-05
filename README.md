@@ -66,7 +66,7 @@ Three problems this solves, and why streaming is the right shape for each:
 
 Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
 consoles on the LAN, pairs with them, and streams live video + audio with full
-controller feedback. Current version: **1.1.2**.
+controller feedback. Current version: **1.2.0**.
 
 | Done | |
 |---|---|
@@ -79,6 +79,7 @@ controller feedback. Current version: **1.1.2**.
 | Stream | H.264/H.265 software decode + display, Opus audio out |
 | Input | full DualSense up (touchpad + motion), rumble + lightbar down |
 | Settings | resolution, fps, codec, bitrate, stats overlay, pad feedback |
+| Capability limits | 1080p60 by default, offered only within what the display and host can do |
 
 **Next, in order of payoff**
 
@@ -127,6 +128,26 @@ First run, once per host console:
    PIN, both typed with the D-pad.
 3. **Cross** streams. **Triangle** wakes a console that shows STANDBY.
    **R1** rescans.
+
+The stream profile defaults to **1080p60 H265**, and Settings only offers
+what your gear can actually deliver. Two things narrow it:
+
+- **The display.** PCC reads the real output mode from
+  `sceVideoOutGetResolutionStatus` at startup, before SDL takes the video-out
+  handle - SDL's ps5 backend reports a hardcoded 1920x1080@60 and never asks
+  the console, so it cannot be trusted for this. A 720p panel caps the list at
+  720p; a 4K one unlocks nothing, because PCC's window is 1080p and that is the
+  most Remote Play carries.
+- **The host console.** Remote Play to a PS4 is 720p H264; 1080p and HEVC are
+  PS5. chiaki does not enforce this - it sends whatever profile it is given and
+  lets the host refuse or downgrade - so PCC applies it. A PS4-only registry
+  caps the Settings list; in a mixed household the list follows your most
+  capable console and each stream is still brought down to what that host can
+  do.
+
+The bottom of the Settings screen always states the ceiling and what is causing
+it, so a missing option reads as a limit rather than a bug. A stored profile
+that exceeds the limits is lowered on startup and PCC says so.
 
 To undo a pairing, use **Paired Devices** on the main menu: it lists what is in
 `hosts.dat` rather than what answered discovery, so a console that is off,

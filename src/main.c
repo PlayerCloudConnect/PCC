@@ -9,6 +9,9 @@
  * + PSN Account ID, persisted to settings.cfg), Cloud Services (status of the
  * planned backends) and About.
  *
+ * The stream profile defaults to 1080p60 but is offered only within what the
+ * display and the host console can actually deliver - see pcc_caps.h.
+ *
  * Menu button indices (SDL ps5 joystick btn_map):
  *   b0 Cross, b1 Circle, b2 Square, b3 Triangle, b9 L1, b10 R1,
  *   b11/12/13/14 D-pad up/down/left/right.
@@ -30,9 +33,10 @@
 #include "pcc_session.h"
 #include "pcc_settings.h"
 #include "pcc_hosts.h"
+#include "pcc_caps.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.1.2"
+#define PCC_VERSION "1.2.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -132,6 +136,22 @@ static SDL_Joystick *open_first_joystick(void)
         }
     }
     return NULL;
+}
+
+/* What the paired consoles imply for the stream profile. A registry with
+ * nothing but PS4s means the 720p/H264 ceiling applies; any PS5, or nothing
+ * paired yet, leaves the full list on offer. */
+static int host_kind_from_store(const PccHostStore *st)
+{
+    if (st->count == 0) {
+        return PCC_HOST_UNKNOWN;
+    }
+    for (int i = 0; i < st->count; i++) {
+        if (st->e[i].is_ps5) {
+            return PCC_HOST_PS5;
+        }
+    }
+    return PCC_HOST_PS4;
 }
 
 static void free_surfaces(SDL_Surface **arr, int n)
@@ -275,6 +295,23 @@ int main(void)
     printf("[PCC] settings: %dp%d codec=%s bitrate=%d | registered hosts: %d\n",
            set.res, set.fps, set.codec ? "H265" : "H264", set.bitrate, store.count);
 
+    /* Ask the console what display it is plugged into BEFORE SDL_Init: SDL
+     * opens the video-out handle and keeps it, and its ps5 backend reports a
+     * hardcoded 1920x1080@60 rather than the real mode. */
+    PccDisplayCaps disp;
+    pcc_caps_probe_display(&disp);
+
+    PccLimits limits;
+    pcc_limits_build(&limits, &disp, host_kind_from_store(&store));
+    int clamped = pcc_settings_clamp(&set, &limits);
+    if (clamped) {
+        pcc_settings_save(&set);
+    }
+    printf("[PCC] offering up to %dp%d, H265 %s%s%s\n",
+           limits.max_res, limits.max_fps,
+           limits.allow_h265 ? "yes" : "no",
+           limits.note[0] ? " - " : "", limits.note);
+
     SDL_SetMainReady();
     setenv("SDL_VIDEODRIVER", "ps5", 1);
     setenv("SDL_AUDIODRIVER", "ps5", 1);
@@ -351,9 +388,16 @@ int main(void)
 
     SDL_Joystick *pad = open_first_joystick();
     printf("[PCC] joystick: %s\n", pad ? SDL_JoystickName(pad) : "none");
-    pcc_notify(pad
-        ? "PCC ready - D-pad to move, Cross selects"
-        : "PCC ready (no pad found - PS button to exit)");
+    if (clamped) {
+        char m[160];
+        snprintf(m, sizeof m, "PCC: stream profile lowered to %dp%d %s - %s",
+                 set.res, set.fps, set.codec ? "H265" : "H264", limits.note);
+        pcc_notify(m);
+    } else {
+        pcc_notify(pad
+            ? "PCC ready - D-pad to move, Cross selects"
+            : "PCC ready (no pad found - PS button to exit)");
+    }
 
     /* PCC palette */
     Uint32 rowOff = SDL_MapRGB(s->format, 0x1b, 0x21, 0x30);
@@ -506,6 +550,12 @@ int main(void)
                                 snprintf(st, sizeof st, "Paired, but hosts.dat could not be written");
                             }
                             host_view_build_rows(&hv, &store, fItem);
+                            /* A new console can change what is on offer. */
+                            pcc_limits_build(&limits, &disp,
+                                             host_kind_from_store(&store));
+                            if (pcc_settings_clamp(&set, &limits)) {
+                                settings_dirty = 1;
+                            }
                         }
                     }
                     if (hv.result) {
@@ -557,6 +607,12 @@ int main(void)
                         paired_view_build(&pv, &store, fItem);
                         /* The host list shows paired/not paired per console. */
                         host_view_build_rows(&hv, &store, fItem);
+                        /* Losing a console can change what is on offer. */
+                        pcc_limits_build(&limits, &disp,
+                                         host_kind_from_store(&store));
+                        if (pcc_settings_clamp(&set, &limits)) {
+                            settings_dirty = 1;
+                        }
                     } else {
                         snprintf(st, sizeof st, "Kept '%s'", name);
                     }
@@ -584,7 +640,8 @@ int main(void)
                     setSel = (setSel + 1) % SET_ROWS;
                 } else if (b == BTN_DPLEFT || b == BTN_DPRIGHT
                            || (b == BTN_CROSS && setSel != SET_ROW_ACCOUNT)) {
-                    pcc_settings_cycle(&set, setSel, (b == BTN_DPLEFT) ? -1 : 1);
+                    pcc_settings_cycle(&set, setSel, (b == BTN_DPLEFT) ? -1 : 1,
+                                       &limits);
                     settings_dirty = 1;
                     settings_build_rows(&set, fItem, setLabelTx, setValueTx);
                 } else if (b == BTN_CROSS && setSel == SET_ROW_ACCOUNT) {
@@ -726,6 +783,30 @@ int main(void)
             if (hint) {
                 pcc_ui_blit(s, hint, (SCR_W - hint->w) / 2, SCR_H - 110);
                 SDL_FreeSurface(hint);
+            }
+            {
+                /* Say what the display and the host allow, so a missing
+                 * option reads as a limit rather than a bug. */
+                char cap[200];
+                if (limits.note[0]) {
+                    snprintf(cap, sizeof cap, "Up to %dp%d, %s.  %s",
+                             limits.max_res, limits.max_fps,
+                             limits.allow_h265 ? "H264 or H265" : "H264 only",
+                             limits.note);
+                } else if (disp.ok) {
+                    snprintf(cap, sizeof cap,
+                             "Up to %dp%d, H264 or H265.  Display reports %dx%d.",
+                             limits.max_res, limits.max_fps,
+                             disp.width, disp.height);
+                } else {
+                    snprintf(cap, sizeof cap, "Up to %dp%d, H264 or H265.",
+                             limits.max_res, limits.max_fps);
+                }
+                SDL_Surface *capTx = pcc_ui_render(fSmall, cap);
+                if (capTx) {
+                    pcc_ui_blit(s, capTx, (SCR_W - capTx->w) / 2, SCR_H - 70);
+                    SDL_FreeSurface(capTx);
+                }
             }
         } else if (view == VIEW_CLOUD) {
             for (int i = 0; i < NCLOUD; i++) {
