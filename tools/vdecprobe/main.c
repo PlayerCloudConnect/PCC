@@ -35,10 +35,21 @@
  *          like everything else; with a valid config it gets past validation
  *          and dies in the real work. The fault is not about our arguments.
  *
- * CONCLUSION: a GPU compute queue needs a graphics/compute submission context,
- * and this process has none - nor would PCC, whose SDL ps5 video backend uses
- * only sceVideoOut plus direct memory (no Agc, no Gnm anywhere in it). See
- * docs/hardware-decode.md for the write-up and what is worth trying next.
+ *   run 9  That conclusion was WRONG. RafaelNGP/psbox-cloud-gaming drives this
+ *          same library on a PS5 with no graphics context involved, and its
+ *          hw_decoder_ps5.cpp differs from runs 5-8 in three ways that matter:
+ *          the decoder's memory is direct memory of **type 12** (its comment
+ *          calls 12 "the PS5's decoder memory type") at 16 KiB alignment, not
+ *          onion or garlic; it is taken with sceKernelAllocateDirectMemory
+ *          over a search range ending at sceKernelGetDirectMemorySize(),
+ *          rather than sceKernelAllocateMainDirectMemory; and it tries compute
+ *          pipes in the order 1,2,3,4,0 - where runs 5-8 died on pipe 0, the
+ *          one it tries LAST. Its decoder config also uses pipelineDepth 1 and
+ *          cpuAffinity 0. This run follows that recipe exactly.
+ *
+ * So the earlier conclusion - that a compute queue needs a graphics context -
+ * was an inference from a fault, and the fault had a simpler cause. See
+ * docs/hardware-decode.md.
  *
  * The probe allocates real console memory and releases it again; it writes
  * nothing to the filesystem.
@@ -64,11 +75,18 @@
 #define PROT_CPU_RW     (PROT_CPU_READ | PROT_CPU_WRITE)
 #define PROT_ALL_RW     (PROT_CPU_RW | PROT_GPU_READ | PROT_GPU_WRITE)
 
-/* Memory types. 0 = write-back onion (CPU-cached, GPU-visible),
- * 3 = write-combined garlic (GPU-fast), 10 = write-back garlic. */
+/* Memory types. 0 = write-back onion, 3 = write-combined garlic, 10 =
+ * write-back garlic - and 12, which psbox-cloud-gaming's decoder uses and its
+ * comment calls "the PS5's decoder memory type". Runs 5-8 used 0 and 3 and the
+ * library faulted; this is the first thing to change. */
 #define MTYPE_WB_ONION   0
 #define MTYPE_WC_GARLIC  3
 #define MTYPE_WB_GARLIC  10
+#define MTYPE_VIDEODEC   12
+
+/* Alignment the same source uses throughout: 16 KiB, not the 0x20000 that
+ * SDL's framebuffer wants. */
+#define VDEC_ALIGN 0x4000
 
 typedef struct {
     uint64_t this_size;
@@ -122,10 +140,23 @@ typedef struct {
 
 static int (*ksceLoadStartModule)(const char *, unsigned long, const void *,
                                   unsigned int, void *, int *);
+/* The sysmodule loader, which is how the working decoder brings libSceVideodec2
+ * up: sceSysmoduleLoadModule(207). It is not in this process to begin with -
+ * run 1 looked for it and found nothing - but it lives in
+ * libSceSysmodule.sprx, which can be dlopened. A module the SYSTEM has started
+ * may be set up in ways the raw kernel loader does not arrange. */
+static int (*ksceSysmoduleLoadModule)(uint16_t id);
+#define SYSMODULE_VIDEODEC2 207
 
 /* PS5 form: no search window, unlike the PS4's AllocateDirectMemory. */
 static int (*ksceAllocateMainDirectMemory)(size_t len, size_t alignment,
                                            int mtype, int64_t *paddr);
+/* The windowed form, which is what the working decoder uses: search from 0 to
+ * the whole of direct memory. */
+static int (*ksceAllocateDirectMemory)(int64_t searchStart, int64_t searchEnd,
+                                       size_t len, size_t alignment,
+                                       int mtype, int64_t *paddr);
+static size_t (*ksceGetDirectMemorySize)(void);
 static int (*ksceMapDirectMemory)(void **addr, size_t len, int prot, int flags,
                                   int64_t start, size_t alignment);
 static int (*ksceReleaseDirectMemory)(int64_t start, size_t len);
@@ -207,7 +238,15 @@ static int block_alloc(Block *b, size_t len, size_t align, int mtype, int prot,
     }
     /* Direct memory is handed out in pages; round up. */
     size_t rounded = (len + align - 1) & ~(align - 1);
-    int rc = ksceAllocateMainDirectMemory(rounded, align, mtype, &b->paddr);
+    int rc;
+    if (ksceAllocateDirectMemory && ksceGetDirectMemorySize) {
+        /* The windowed allocator, as the working decoder uses it: the whole of
+         * direct memory is the search range. */
+        int64_t end = (int64_t)ksceGetDirectMemorySize();
+        rc = ksceAllocateDirectMemory(0, end, rounded, align, mtype, &b->paddr);
+    } else {
+        rc = ksceAllocateMainDirectMemory(rounded, align, mtype, &b->paddr);
+    }
     printf("[vdecprobe]   alloc %-9s %8zu bytes mtype=%2d -> rc=0x%08x paddr=0x%llx\n",
            what, rounded, mtype, (unsigned)rc, (unsigned long long)b->paddr);
     if (rc != 0) {
@@ -251,6 +290,8 @@ int main(void)
     /* ---- bind everything ---- */
     ksceLoadStartModule = dlsym(RTLD_DEFAULT, "sceKernelLoadStartModule");
     ksceAllocateMainDirectMemory = dlsym(RTLD_DEFAULT, "sceKernelAllocateMainDirectMemory");
+    ksceAllocateDirectMemory = dlsym(RTLD_DEFAULT, "sceKernelAllocateDirectMemory");
+    ksceGetDirectMemorySize = dlsym(RTLD_DEFAULT, "sceKernelGetDirectMemorySize");
     ksceMapDirectMemory = dlsym(RTLD_DEFAULT, "sceKernelMapDirectMemory");
     ksceReleaseDirectMemory = dlsym(RTLD_DEFAULT, "sceKernelReleaseDirectMemory");
     ksceMunmap = dlsym(RTLD_DEFAULT, "sceKernelMunmap");
@@ -261,15 +302,43 @@ int main(void)
         return 1;
     }
 
-    for (int i = 0; i < NDEPS; i++) {
-        int res = 0;
-        ksceLoadStartModule(DEPS[i], 0, NULL, 0, NULL, &res);
+    /* Try the sysmodule route first, as the working decoder does. 0 and
+     * 0x80020063 (already loaded) both count as success. */
+    void *sysmod = dlopen("libSceSysmodule.sprx", RTLD_LAZY);
+    printf("[vdecprobe] dlopen libSceSysmodule.sprx -> %s\n",
+           sysmod ? "OK" : dlerror());
+    if (sysmod) {
+        ksceSysmoduleLoadModule = dlsym(sysmod, "sceSysmoduleLoadModule");
     }
-    int res = 0;
-    int mod = ksceLoadStartModule("/system/common/lib/libSceVideodec2.sprx",
-                                  0, NULL, 0, NULL, &res);
-    printf("[vdecprobe] modules started, libSceVideodec2 id=0x%x res=0x%x\n",
-           (unsigned)mod, (unsigned)res);
+    if (!ksceSysmoduleLoadModule) {
+        ksceSysmoduleLoadModule = dlsym(RTLD_DEFAULT, "sceSysmoduleLoadModule");
+    }
+    printf("[vdecprobe] sceSysmoduleLoadModule %p\n",
+           (void *)ksceSysmoduleLoadModule);
+    int sysmodule_ok = 0;
+    if (ksceSysmoduleLoadModule) {
+        int srec = ksceSysmoduleLoadModule(SYSMODULE_VIDEODEC2);
+        sysmodule_ok = (srec == 0 || (unsigned)srec == 0x80020063u);
+        printf("[vdecprobe] sceSysmoduleLoadModule(207) -> 0x%08x %s\n",
+               (unsigned)srec, sysmodule_ok ? "loaded" : "FAILED");
+    }
+
+    /* Only ONE load route. Doing both - sysmodule and then the kernel loader
+     * on the same module - made run 10 die even earlier than before, before it
+     * could reach the first query, so the two evidently do not mix. */
+    if (!sysmodule_ok) {
+        for (int i = 0; i < NDEPS; i++) {
+            int res = 0;
+            ksceLoadStartModule(DEPS[i], 0, NULL, 0, NULL, &res);
+        }
+        int res = 0;
+        int mod = ksceLoadStartModule("/system/common/lib/libSceVideodec2.sprx",
+                                      0, NULL, 0, NULL, &res);
+        printf("[vdecprobe] kernel loader: libSceVideodec2 id=0x%x res=0x%x\n",
+               (unsigned)mod, (unsigned)res);
+    } else {
+        printf("[vdecprobe] loaded by the system; not touching the kernel loader\n");
+    }
 
     void *lib = dlopen("libSceVideodec2.sprx", RTLD_LAZY);
     if (!lib) {
@@ -302,16 +371,13 @@ int main(void)
         return 1;
     }
 
-    /* Alignment and memory type here are not the PS4's. SDL's own ps5 video
-     * backend - which demonstrably works on this console - allocates its
-     * GPU-visible framebuffer with sceKernelAllocateMainDirectMemory(size,
-     * 0x20000, 3) and maps it 0x33. Run 5 used the PS4's 0x4000 / write-back
-     * onion and the library faulted on it, so follow the console's own
-     * convention instead. */
+    /* Type 12 at 16 KiB, as the working decoder does it. Runs 5-8 tried onion
+     * and garlic at 0x4000 and 0x20000, and the library faulted on all of
+     * them. */
     Block compute_blk;
-    printf("[vdecprobe] allocating compute memory (align 0x20000, WC garlic):\n");
-    if (block_alloc(&compute_blk, cmi.cpu_gpu_memory_size, 0x20000,
-                    MTYPE_WC_GARLIC, PROT_ALL_RW, "cpu_gpu") != 0) {
+    printf("[vdecprobe] allocating compute memory (align 0x4000, mtype 12):\n");
+    if (block_alloc(&compute_blk, cmi.cpu_gpu_memory_size, VDEC_ALIGN,
+                    MTYPE_VIDEODEC, PROT_ALL_RW, "cpu_gpu") != 0) {
         printf("[vdecprobe] RESULT: could not get compute memory.\n");
         restore();
         return 1;
@@ -397,15 +463,20 @@ int main(void)
                        ? "validated - so the crash is argument-driven"
                        : "unexpected");
         }
-        for (int pipe = 0; pipe < 7 && !queue; pipe++) {
+        /* Pipe order matters, or at least pipe 0 does: the working decoder
+         * tries 1,2,3,4,0 - and pipe 0, which runs 5-8 tried FIRST and died
+         * on, is the one it leaves until last. */
+        static const int PIPES[] = { 1, 2, 3, 4, 0 };
+        for (int pi = 0; pi < (int)(sizeof PIPES / sizeof PIPES[0]) && !queue; pi++) {
+            int pipe = PIPES[pi];
             Vdec2ComputeConfigInfo cc;
             memset(&cc, 0, sizeof cc);
             cc.this_size = sizeof cc;
             cc.compute_pipe_id = (uint16_t)pipe;
             cc.compute_queue_id = 0;
-            cc.check_memory_type = 1;
+            cc.check_memory_type = 0;
             printf("[vdecprobe] >>> AllocateComputeQueue(pipe=%d queue=0 "
-                   "check_memory_type=1)\n", pipe);
+                   "check_memory_type=0)\n", pipe);
             rc = vdAllocateComputeQueue(&cc, &cmi, &queue);
             printf("[vdecprobe] <<< rc=0x%08x queue=%p\n", (unsigned)rc, queue);
             if (rc != VDEC2_OK) {
@@ -440,10 +511,12 @@ int main(void)
         cfg.max_level = cases[i].level;
         cfg.max_frame_width = 1920;
         cfg.max_frame_height = 1088;
-        cfg.max_dpb_frame_count = 4;
-        cfg.decode_pipeline_depth = 2;
+        /* The working decoder's numbers: DPB 2 and pipeline depth 1 for the
+         * 1080p60 preset, and affinity 0 rather than a mask of every core. */
+        cfg.max_dpb_frame_count = 2;
+        cfg.decode_pipeline_depth = 1;
         cfg.compute_queue = queue;
-        cfg.cpu_affinity_mask = 0x3f;
+        cfg.cpu_affinity_mask = 0;
         cfg.cpu_thread_priority = 700;
         cfg.optimize_progressive = 1;
         mem.this_size = sizeof mem;
@@ -469,16 +542,21 @@ int main(void)
 
         printf("[vdecprobe] allocating decoder memory for %s:\n", cases[i].name);
         int ok = 1;
-        if (block_alloc(&cpu_blk, mem.cpu_memory_size, 0x4000,
-                        MTYPE_WB_ONION, PROT_CPU_RW, "cpu") != 0) {
+        /* Same types and protections the working decoder uses: the GPU block
+         * is write-only from the CPU side (0x32), the shared block read/write
+         * (0x33), and both are decoder memory. */
+        if (block_alloc(&cpu_blk, mem.cpu_memory_size, VDEC_ALIGN,
+                        MTYPE_VIDEODEC, PROT_CPU_RW, "cpu") != 0) {
             ok = 0;
         }
-        if (ok && block_alloc(&gpu_blk, mem.gpu_memory_size, 0x4000,
-                              MTYPE_WC_GARLIC, PROT_ALL_RW, "gpu") != 0) {
+        if (ok && block_alloc(&gpu_blk, mem.gpu_memory_size, VDEC_ALIGN,
+                              MTYPE_VIDEODEC,
+                              PROT_CPU_WRITE | PROT_GPU_READ | PROT_GPU_WRITE,
+                              "gpu") != 0) {
             ok = 0;
         }
-        if (ok && block_alloc(&cg_blk, mem.cpu_gpu_memory_size, 0x4000,
-                              MTYPE_WB_ONION, PROT_ALL_RW, "cpu_gpu") != 0) {
+        if (ok && block_alloc(&cg_blk, mem.cpu_gpu_memory_size, VDEC_ALIGN,
+                              MTYPE_VIDEODEC, PROT_ALL_RW, "cpu_gpu") != 0) {
             ok = 0;
         }
 

@@ -76,20 +76,64 @@ process has none. Nor would PCC itself: SDL's ps5 video backend uses only
 `sceVideoOut` plus direct memory — grep it for `Agc` or `Gnm` and there are no
 hits — so running the same code inside PCC's process would hit the same wall.
 
+## A working implementation exists, and the earlier conclusion was wrong
+
+[RafaelNGP/psbox-cloud-gaming](https://github.com/RafaelNGP/psbox-cloud-gaming)
+(GPL-3.0-or-later) is a native Xbox Cloud Gaming app for the PS5 whose
+`src/media/hw_decoder_ps5.cpp` drives this same library successfully. Its
+header comment credits BlackBearReloaded's ProsperoLight and its
+`ps5-hardware-video-decoding-research` for the struct layouts.
+
+**It needs no graphics context.** The compute queue comes straight from
+`sceVideodec2AllocateComputeQueue`, and its own comment says Vulkan Video is
+not an option because "RADV offers no Vulkan Video on the console". So the
+conclusion above — that a compute queue requires a graphics/compute submission
+context — was an inference drawn from a fault, and it does not hold.
+
+What it does differently, and what happened when each was tried here:
+
+| | this probe, runs 5-8 | psbox | tried (runs 9-11) |
+|---|---|---|---|
+| decoder memory type | 0 (onion) and 3 (garlic) | **12**, "the PS5's decoder memory type" | still faults |
+| allocator | `sceKernelAllocateMainDirectMemory` | `sceKernelAllocateDirectMemory(0, GetDirectMemorySize(), …)` | still faults |
+| alignment | 0x4000, then 0x20000 | 0x4000 throughout | still faults |
+| compute pipe order | 0 first | **1,2,3,4,0** — 0 is tried LAST | still faults on pipe 1 |
+| pipeline depth / DPB / affinity | 2 / 4 / 0x3f | 1 / 2 / 0 | no change |
+| module load | `sceKernelLoadStartModule` on the sprx | `sceSysmoduleLoadModule(207)` | see below |
+
+The module-load difference is the one that moved: `sceSysmoduleLoadModule` is
+absent from this process, but it lives in `libSceSysmodule.sprx`, which
+dlopens, and **`sceSysmoduleLoadModule(207)` then returns 0**. So the system
+will load the decoder for a payload. But after that load, `dlopen` on
+libSceVideodec2 kills the process — and doing both loads (sysmodule, then the
+kernel loader) kills it even earlier than using the kernel loader alone. One
+route or the other, not both, and the sysmodule route leaves no way found yet
+to get the entry-point addresses.
+
+## What still differs, and it is structural
+
+psbox is a **native application**: an eboot in its own `PPSA99810` folder,
+started by the system loader, built on the PS5_Vulkan toolchain, with a Vulkan
+context and an app's own privileges. This probe is a payload injected into a
+hijacked process. Whatever the compute queue needs, that difference is the
+remaining candidate — not the memory type, the allocator, the alignment or the
+pipe, all of which have now been matched exactly.
+
 ## What is left, in order of appeal
 
-1. **The older `libSceVideodec` (v1) API.** `libSceVideodec.sprx` is on the
-   console and loads cleanly. Its PS4-era interface
-   (`sceVideodecQueryResourceInfo` / `sceVideodecCreateDecoder` /
-   `sceVideodecDecode`) has no compute-queue concept, so it may sidestep the
-   blocker entirely. Cheapest thing to try next; needs its struct layouts
-   researched the same way Videodec2's were.
-2. **Give the process a GPU context.** Bind `libSceAgcDriver` or
-   `libSceGnmDriver` and create a real submission context before asking for a
-   compute queue. This is the "correct" answer and much the largest job: AGC is
-   a big API with no SDK support here, and it would have to be reverse
-   engineered the same way.
-3. **Keep software decode and lower the target.** 720p60, or 1080p30, or H.264
+1. **Resolve the entry points after a sysmodule load.** `sceSysmoduleLoadModule(207)`
+   succeeds; what is missing is a way to reach the functions afterwards without
+   the `dlopen` that kills the process. `sceKernelDlsym` on the sysmodule's
+   handle, or reading the loaded module list, are the obvious things to try.
+   Cheapest next step by far, and it is the one difference that has shown any
+   movement.
+2. **Compare against ProsperoLight** (BlackBearReloaded), which is where
+   psbox's layouts came from and which may run as a payload rather than an app.
+   If it does, it answers the structural question outright.
+3. **Build PCC as a native app** rather than a payload, as psbox is. That is a
+   large change to how PCC is built and launched, and it would be a decision
+   about the whole project rather than about decode.
+4. **Keep software decode and lower the target.** 720p60, or 1080p30, or H.264
    instead of HEVC. Already available in PCC's Settings and costs nothing.
 
 Until one of the first two lands, software decode stays the video path and the
