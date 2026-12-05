@@ -38,7 +38,7 @@
 #include "pcc_steam.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.5.0"
+#define PCC_VERSION "1.5.1"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -429,6 +429,17 @@ int main(void)
                  cerr == CHIAKI_ERR_SUCCESS ? "chiaki ready" : chiaki_error_string(cerr));
         printf("[PCC] chiaki_lib_init: %s\n", chiaki_error_string(cerr));
     }
+
+    /* Trust anchors, before anything can make an HTTPS request. libcurl reads
+     * CURL_CA_BUNDLE when it decides its default CA path, so setting it here
+     * covers every curl user in the process - including the one inside
+     * libchiaki that fetches the PS Plus cloud catalogue, which would
+     * otherwise fail verification. The curl in the sysroot was built expecting
+     * /user/homebrew/etc/ca-bundle.crt, which does not exist on a console:
+     * measured with tools/xcloudprobe/https.c, where verification failed with
+     * CURLE_SSL_CACERT_BADFILE while the same request succeeded with
+     * verification off. */
+    setenv("CURL_CA_BUNDLE", PCC_DIR "/ca-bundle.crt", 1);
 
     PccSettings set;
     pcc_settings_load(&set);

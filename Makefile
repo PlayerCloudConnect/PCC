@@ -14,7 +14,7 @@ ELF := pcc.elf
 
 # Distribution identity (also in sce_sys/param.json). TITLEID: 4 upper + 5 digits.
 TITLEID := KEEP00001
-VERSION := 1.5.0
+VERSION := 1.5.1
 
 # Homebrew tree where we installed SDL2 (from scripts/build-libs.sh).
 HB := $(PS5_PAYLOAD_SDK)/target/user/homebrew
@@ -121,6 +121,12 @@ package: $(ELF)
 	cp sce_sys/icon0.png $(DIST)/sce_sys/icon0.png
 	cp sce_sys/param.json $(DIST)/sce_sys/param.json
 	cp assets/font.ttf $(DIST)/font.ttf
+# Trust anchors for every HTTPS call PCC makes - the PS Plus cloud
+# catalogue and provisioning, and the Xbox sign-in chain. A console has no
+# certificate store of its own, and the curl in the sysroot was built
+# expecting one at a path that does not exist there, so verification fails
+# outright without this.
+	cp assets/ca-bundle.crt $(DIST)/ca-bundle.crt
 	@echo "packaged -> $(DIST)/ (copy to PS5 /data/homebrew/PCC/)"
 
 # Distributable zip for manual install / a homebrew-store release asset. Contains

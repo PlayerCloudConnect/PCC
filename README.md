@@ -66,7 +66,7 @@ Three problems this solves, and why streaming is the right shape for each:
 
 Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
 consoles on the LAN, pairs with them, and streams live video + audio with full
-controller feedback. Current version: **1.5.0**.
+controller feedback. Current version: **1.5.1**.
 
 | Done | |
 |---|---|
@@ -180,7 +180,10 @@ existed. Neither does.
 
 Files PCC keeps in `/data/homebrew/PCC/`: `settings.cfg` (plain text,
 hand-editable), `hosts.dat` (Remote Play pairing records) and `steam.dat` (the
-device identity Steam hosts recognise). Side files (`registered.dat`, `account_id.txt`, `pin.txt`, and `npsso.txt`
+device identity Steam hosts recognise). It also ships `ca-bundle.crt`, the
+trust anchors for every HTTPS call it makes — a console has no certificate
+store of its own, so without it certificate verification fails outright. Needs
+replacing when certificates change; it is a plain PEM file. Side files (`registered.dat`, `account_id.txt`, `pin.txt`, and `npsso.txt`
 if you use it) are imported on first run and then deleted, so a credential
 lives in one place only and unpairing really removes it. A file whose value
 did not survive the import is left alone rather than deleted, since it would

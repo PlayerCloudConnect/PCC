@@ -26,6 +26,7 @@ xCloud is protocol plumbing already extracted from psbox.
 | On-console | C++ runtime fine, PeerConnection created, four data channels created, H.264 recv-only track added, signalling state advanced |
 | ICE gathering | **works** — one host candidate, gathering complete |
 | SDP produced | H.264 recv-only track, DTLS fingerprint, SCTP data-channel section |
+| HTTPS to Microsoft | **works, verified** — needs the shipped CA bundle |
 
 That libdatachannel cross-compiled for the PS5 untouched was the part expected
 to fight, and it did not. Note this is PCC's first C++ dependency; the SDK's
@@ -58,13 +59,41 @@ a=end-of-candidates
 RESULT: 1 candidate(s), gathering complete
 ```
 
+## Names resolve, but there are no certificates
+
+Measured with `tools/xcloudprobe/https.c` against Microsoft's public OpenID
+discovery document:
+
+```
+resolve + connect        FAILED: SSL CA cert (77)
+ssl backend OpenSSL/3.5.2, default ca /user/homebrew/etc/ca-bundle.crt
+verify on, default ca    FAILED: SSL CA cert (77)
+verify off (diagnostic)  HTTP 200, 1775 bytes  OK     <- the transport works
+verify on, bundle found  HTTP 200, 1775 bytes  OK     <- with a bundle shipped
+```
+
+So **name resolution works fine through libcurl** — it does not go through the
+`getaddrinfo` path that broke ICE, which was the thing worth checking. The only
+problem was trust anchors: the curl in the sysroot was built expecting
+`/user/homebrew/etc/ca-bundle.crt`, which does not exist on a console, and
+there is no certificate store anywhere on it.
+
+PCC now ships `assets/ca-bundle.crt` (112 certificates, the Mozilla trust store
+as packaged by the build machine's `ca-certificates`) into
+`/data/homebrew/PCC/ca-bundle.crt`, and `main()` sets `CURL_CA_BUNDLE` to it
+before anything can make a request. libcurl reads that variable when choosing
+its default CA path, so one `setenv` covers **every** curl user in the
+process — including the one inside libchiaki that fetches the PS Plus cloud
+catalogue, which would have failed verification for the same reason and had
+never been run.
+
+It will need refreshing when certificates change; it is a plain PEM file, so
+replacing it is a copy.
+
 ## Next
 
 1. **Write the auth chain**: device code, XBL user token, XSTS, GSSV login.
-   HTTP and JSON, both already linked. Worth checking early whether libcurl
-   resolves names here — it may use its own resolver and be unaffected by the
-   `getaddrinfo` limitation, but if not, that chain needs the console's
-   `sceNetResolver*` API bound by hand.
+   HTTP and JSON are both linked and the transport is now proven.
 2. **The session dance**: `/v5/sessions/cloud/play`, poll state, connect, then
    the SDP and ICE exchange over HTTPS, keepalive every 30 s.
 3. **The JSON handshake** on the `message` channel, then the H.264 jitter

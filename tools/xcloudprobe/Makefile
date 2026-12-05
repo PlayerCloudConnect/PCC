@@ -36,13 +36,27 @@ LDLIBS := -Wl,--start-group \
           -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl \
           -Wl,--end-group
 
-all: $(ELF)
+HTTPS_ELF := httpsprobe.elf
+
+# The auth chain's own dependencies: libcurl and the TLS stack, with the
+# transitive set pulled from pkg-config exactly as PCC's own Makefile does.
+CURL_LIBS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --static --libs libcurl openssl)
+
+all: $(ELF) $(HTTPS_ELF)
 
 $(ELF): main.cpp
 	$(CXX) $(CXXFLAGS) -o $@ $^ -L$(SDK_HB)/lib $(LDLIBS)
 
+# Plain C and no WebRTC: this one only asks whether the console can resolve a
+# name and verify a certificate.
+$(HTTPS_ELF): https.c
+	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -o $@ $^ \
+	    -L$(SDK_HB)/lib -Wl,--start-group $(CURL_LIBS) \
+	    -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl \
+	    -Wl,--end-group
+
 clean:
-	rm -f $(ELF)
+	rm -f $(ELF) $(HTTPS_ELF)
 
 run: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)
