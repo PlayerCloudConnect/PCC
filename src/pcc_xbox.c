@@ -1,4 +1,4 @@
-/* xcauth - see xcauth.h. The sign-in chain is four services in sequence:
+/* pcc_xbox - see pcc_xbox.h. The sign-in chain is four services in sequence:
  *
  *   1. Microsoft device code   login.microsoftonline.com  -> an access token
  *   2. Xbox Live user token    user.auth.xboxlive.com     -> a user token + hash
@@ -13,7 +13,7 @@
  * what the xbox.com web client sends. The client id is a public OAuth client
  * of play.xbox.com, so there is no registration involved.
  */
-#include "xcauth.h"
+#include "pcc_xbox.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -332,7 +332,8 @@ static int msa_refresh(const char *refresh, const char *scope_form,
 
 /* The device-code flow. Prints the code and waits for the user. */
 static int msa_device_code(char *access, size_t accesssz,
-                           char *refresh, size_t refreshsz, const char *tag)
+                           char *refresh, size_t refreshsz, const char *tag,
+                           XcProgress cb, void *cbuser)
 {
     /* Not 256: Microsoft's device_code runs to around a thousand characters,
      * and a truncated one is rejected as invalid_grant on the first poll -
@@ -357,10 +358,16 @@ static int msa_device_code(char *access, size_t accesssz,
             xc_buf_free(&b);
             return 0;
         }
-        char user_code[64], verify[256];
+        char user_code[64], verify[256], verify_full[512];
         xc_jstr(j, "user_code", user_code, sizeof user_code);
         if (!xc_jstr(j, "verification_uri", verify, sizeof verify)) {
             snprintf(verify, sizeof verify, "https://www.microsoft.com/link");
+        }
+        /* When the service offers it, this URL carries the code already, so a
+         * phone that scans it has nothing left to type. Not always sent. */
+        if (!xc_jstr(j, "verification_uri_complete", verify_full,
+                     sizeof verify_full)) {
+            verify_full[0] = '\0';
         }
         xc_jstr(j, "device_code", device_code, sizeof device_code);
         interval = xc_jint(j, "interval", 5);
@@ -373,6 +380,11 @@ static int msa_device_code(char *access, size_t accesssz,
         printf("[%s] ====================================\n", tag);
         printf("[%s] waiting up to %d seconds (device code %zu chars)...\n\n",
                tag, expires, strlen(device_code));
+
+        if (cb) {
+            cb(cbuser, XC_STAGE_CODE, user_code,
+               verify_full[0] ? verify_full : verify, verify);
+        }
 
         json_object_put(j);
         xc_buf_free(&b);
@@ -404,6 +416,12 @@ static int msa_device_code(char *access, size_t accesssz,
             xc_jstr(j, "error", e, sizeof e);
             if (strcmp(e, "authorization_pending") == 0) {
                 printf("[%s]   still waiting (%ds)\n", tag, waited);
+                if (cb) {
+                    char how[64];
+                    snprintf(how, sizeof how, "%d of %d seconds left",
+                             expires - waited, expires);
+                    cb(cbuser, XC_STAGE_WAITING, NULL, NULL, how);
+                }
             } else if (strcmp(e, "slow_down") == 0) {
                 interval += 5;
                 printf("[%s]   slowing down to %ds\n", tag, interval);
@@ -414,6 +432,14 @@ static int msa_device_code(char *access, size_t accesssz,
                        e[0] ? e : "unknown");
                 if (d[0]) {
                     printf("[%s]   %.280s\n", tag, d);
+                }
+                if (cb) {
+                    cb(cbuser, XC_STAGE_FAILED, NULL, NULL,
+                       strcmp(e, "expired_token") == 0
+                           ? "The code expired. Try again."
+                           : strcmp(e, "authorization_declined") == 0
+                                 ? "Sign-in was declined."
+                                 : "Microsoft refused the sign-in.");
                 }
                 failed = 1;
             }
@@ -428,18 +454,45 @@ static int msa_device_code(char *access, size_t accesssz,
         }
     }
     printf("[%s] RESULT: the code expired without a sign-in.\n", tag);
+    if (cb) {
+        cb(cbuser, XC_STAGE_FAILED, NULL, NULL,
+           "The code expired before anyone entered it.");
+    }
     return 0;
+}
+
+int xc_auth_have_stored(void)
+{
+    char buf[8192];
+    return store_load(buf, sizeof buf);
+}
+
+int xc_auth_forget(void)
+{
+    return unlink(XC_TOKEN_STORE) == 0;
 }
 
 /* ----- the chain --------------------------------------------------------- */
 
 int xc_auth_signin(XcAuth *a, const char *tag)
 {
+    return xc_auth_signin_cb(a, tag, NULL, NULL);
+}
+
+int xc_auth_signin_cb(XcAuth *a, const char *tag, XcProgress cb, void *cbuser)
+{
     memset(a, 0, sizeof *a);
+    if (cb) {
+        cb(cbuser, XC_STAGE_START, NULL, NULL, NULL);
+    }
 
     if (access(XC_CA_BUNDLE, R_OK) != 0) {
         printf("[%s] RESULT: %s is missing - deploy PCC 1.5.1 or later first; "
                "without it nothing will verify.\n", tag, XC_CA_BUNDLE);
+        if (cb) {
+            cb(cbuser, XC_STAGE_FAILED, NULL, NULL,
+               "ca-bundle.crt is missing from this install.");
+        }
         return 1;
     }
 
@@ -458,8 +511,11 @@ int xc_auth_signin(XcAuth *a, const char *tag)
     } else {
         printf("[%s] 1/5 asking Microsoft for a device code\n", tag);
         if (!msa_device_code(msa_access, sizeof msa_access,
-                             a->refresh, sizeof a->refresh, tag)) {
+                             a->refresh, sizeof a->refresh, tag, cb, cbuser)) {
             return 1;
+        }
+        if (cb) {
+            cb(cbuser, XC_STAGE_TOKENS, NULL, NULL, NULL);
         }
         printf("[%s] 2/5 signed in (access token %zu chars)\n", tag,
                strlen(msa_access));
@@ -567,6 +623,11 @@ int xc_auth_signin(XcAuth *a, const char *tag)
             printf("[%s] RESULT: HTTP 403 - the account has no Game Pass plan "
                    "that includes cloud gaming, or xCloud is not offered in "
                    "this region. The chain itself worked.\n", tag);
+            if (cb) {
+                cb(cbuser, XC_STAGE_FAILED, NULL, NULL,
+                   "Signed in, but this account has no Game Pass plan that "
+                   "includes cloud gaming.");
+            }
             xc_buf_free(&b);
             return 2;
         }
@@ -612,7 +673,14 @@ int xc_auth_signin(XcAuth *a, const char *tag)
     if (!a->base_uri[0]) {
         printf("[%s] RESULT: signed in, but the login named no region to "
                "stream from.\n", tag);
+        if (cb) {
+            cb(cbuser, XC_STAGE_FAILED, NULL, NULL,
+               "Signed in, but no streaming region was offered.");
+        }
         return 1;
+    }
+    if (cb) {
+        cb(cbuser, XC_STAGE_DONE, NULL, NULL, a->region);
     }
     return 0;
 }

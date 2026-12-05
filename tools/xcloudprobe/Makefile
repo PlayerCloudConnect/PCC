@@ -20,6 +20,10 @@ RTC_SRC   := $(RTC_ROOT)/libdatachannel
 RTC_BUILD := $(RTC_ROOT)/build/libdatachannel
 SDK_HB    := $(PS5_PAYLOAD_SDK)/target/user/homebrew
 
+# The sign-in chain lives with PCC now, not here: one implementation, used by
+# PCC's sign-in screen and by both probes.
+PCC_SRC   := ../../src
+
 CXXFLAGS := -Wall -Werror -g -std=c++17 \
             -I$(RTC_SRC)/include \
             -I$(SDK_HB)/include
@@ -58,10 +62,9 @@ $(HTTPS_ELF): https.c
 	    -Wl,--end-group
 
 # The sign-in chain: curl for the four services, json-c for their bodies.
-# xcauth.c is shared with sessionprobe - one implementation of the chain, not
-# two that can drift apart.
-$(AUTH_ELF): auth.c xcauth.c xcauth.h
-	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -o $@ auth.c xcauth.c \
+$(AUTH_ELF): auth.c $(PCC_SRC)/pcc_xbox.c $(PCC_SRC)/pcc_xbox.h
+	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -I$(PCC_SRC) -o $@ \
+	    auth.c $(PCC_SRC)/pcc_xbox.c \
 	    -L$(SDK_HB)/lib -Wl,--start-group $(CURL_LIBS) -ljson-c \
 	    -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl \
 	    -lSceRandom -Wl,--end-group
@@ -69,12 +72,12 @@ $(AUTH_ELF): auth.c xcauth.c xcauth.h
 # The session probe needs both halves: the auth chain's HTTP and JSON, and the
 # whole WebRTC stack. C++ because libdatachannel is, with the one C file
 # compiled separately and linked in.
-build/xcauth.o: xcauth.c xcauth.h
+build/pcc_xbox.o: $(PCC_SRC)/pcc_xbox.c $(PCC_SRC)/pcc_xbox.h
 	mkdir -p build
-	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -c -o $@ xcauth.c
+	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -c -o $@ $(PCC_SRC)/pcc_xbox.c
 
-$(SESS_ELF): session.cpp build/xcauth.o xcauth.h
-	$(CXX) $(CXXFLAGS) -o $@ session.cpp build/xcauth.o \
+$(SESS_ELF): session.cpp build/pcc_xbox.o $(PCC_SRC)/pcc_xbox.h
+	$(CXX) $(CXXFLAGS) -I$(PCC_SRC) -o $@ session.cpp build/pcc_xbox.o \
 	    -L$(SDK_HB)/lib -Wl,--start-group $(CURL_LIBS) -ljson-c \
 	    $(RTC_BUILD)/libdatachannel-static.a \
 	    $(RTC_BUILD)/deps/usrsctp/usrsctplib/libusrsctp.a \

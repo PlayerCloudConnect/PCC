@@ -1,7 +1,7 @@
 /* authprobe - does the whole Xbox Cloud sign-in chain work on this console?
  *
- * The chain itself lives in xcauth.c, because sessionprobe needs the same
- * thing. This is the question on top of it: having signed in, is the gsToken
+ * The chain itself lives in src/pcc_xbox.c, because PCC's own sign-in screen
+ * and sessionprobe need the same thing. This is the question on top of it: having signed in, is the gsToken
  * actually accepted? One authorised call answers that.
  *
  * A token that parses only proves the shape of the chain. A 200 from an
@@ -11,14 +11,14 @@
  *
  * Nothing is printed but statuses, lengths and counts: no token, gamertag,
  * XUID or game name. The one thing kept on the console is the refresh token
- * (xcauth.h: XC_TOKEN_STORE), so the next run needs no sign-in.
+ * (pcc_xbox.h: XC_TOKEN_STORE), so the next run needs no sign-in.
  */
 #include <stdio.h>
 #include <string.h>
 
 #include <curl/curl.h>
 
-#include "xcauth.h"
+#include "pcc_xbox.h"
 
 int main(void)
 {

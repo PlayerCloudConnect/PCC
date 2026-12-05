@@ -1,5 +1,6 @@
-/* PCC — getaddrinfo compatibility for the PS5, force-included into the WebRTC
- * build (see scripts/build-xcloud.sh).
+/* PCC — resolver compatibility for the PS5, force-included into the WebRTC
+ * build (see scripts/build-xcloud.sh). Two shims: getaddrinfo, which will not
+ * accept a service string, and getnameinfo, which refuses outright.
  *
  * This console's getaddrinfo cannot accept a service string. Measured with
  * tools/xcloudprobe:
@@ -25,9 +26,10 @@
 #define PCC_PS5_GETADDRINFO_COMPAT_H
 
 /* Pull in the real declaration before the name is taken. */
-#include <arpa/inet.h>   /* htons */
+#include <arpa/inet.h>   /* htons, inet_ntop */
 #include <netdb.h>
 #include <netinet/in.h>
+#include <stdio.h>       /* snprintf */
 #include <stdlib.h>
 #include <sys/socket.h>
 
@@ -67,9 +69,64 @@ static inline int pcc_getaddrinfo_compat(const char *node, const char *service,
     return 0;
 }
 
+/* The other half of the problem. This console's getnameinfo fails with EINVAL
+ * (errno 22) for an ordinary numeric request, and that breaks libjuice where
+ * it matters most: ice.c turns a sockaddr into a candidate's host and port
+ * with it, so a failure there reads
+ *
+ *     juice: getnameinfo failed, errno=22
+ *     juice: Failed to create host candidate
+ *
+ * and an agent with no host candidate of its own has nothing to offer the
+ * other side. Measured with tools/xcloudprobe/session.cpp: one candidate was
+ * gathered where a dual-stack socket should have produced several.
+ *
+ * Nothing in libjuice needs a name looked up here - every caller asks for
+ * NI_NUMERICHOST - so the fallback formats the address itself. The real call
+ * is tried first, so a platform where it works is untouched. */
+static inline int pcc_getnameinfo_compat(const struct sockaddr *sa,
+                                         socklen_t salen, char *host,
+                                         socklen_t hostlen, char *serv,
+                                         socklen_t servlen, int flags)
+{
+    int rc = (getnameinfo)(sa, salen, host, hostlen, serv, servlen, flags);
+    if (rc == 0 || !sa) {
+        return rc;
+    }
+
+    const void *addr;
+    unsigned short port;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)(const void *)sa;
+        addr = &s4->sin_addr;
+        port = s4->sin_port;
+    } else if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)(const void *)sa;
+        addr = &s6->sin6_addr;
+        port = s6->sin6_port;
+    } else {
+        return rc;  /* not ours to fix */
+    }
+
+    if (host && hostlen > 0) {
+        if (!inet_ntop(sa->sa_family, addr, host, (socklen_t)hostlen)) {
+            return rc;
+        }
+    }
+    if (serv && servlen > 0) {
+        snprintf(serv, (size_t)servlen, "%u", (unsigned)ntohs(port));
+    }
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif
+
+#define getnameinfo(sa, salen, host, hostlen, serv, servlen, flags) \
+    pcc_getnameinfo_compat((sa), (salen), (host), (hostlen), (serv), \
+                           (servlen), (flags))
+
 
 #define getaddrinfo(node, service, hints, res) \
     pcc_getaddrinfo_compat((node), (service), (hints), (res))

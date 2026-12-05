@@ -35,10 +35,12 @@
 #include "pcc_hosts.h"
 #include "pcc_caps.h"
 #include "pcc_cloud.h"
+#include "pcc_qr.h"
 #include "pcc_steam.h"
 #include "pcc_ui.h"
+#include "pcc_xbox.h"
 
-#define PCC_VERSION "1.5.1"
+#define PCC_VERSION "1.6.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -82,12 +84,14 @@ static void pcc_notify(const char *msg)
 #define VIEW_PAIRED   5
 #define VIEW_HELP     6
 #define VIEW_STEAM    7
+#define VIEW_XBOX     8
 
 static const char *MENU[] = {
     "Remote Play",
     "Paired Devices",
     "Cloud Services",
     "Steam",
+    "Xbox Cloud",
     "Settings",
     "Signing in",
     "About",
@@ -349,6 +353,106 @@ static void cloud_progress(const char *message, void *user)
     pcc_notify(message);
 }
 
+/* ---- Xbox sign-in ------------------------------------------------------
+ *
+ * The chain in pcc_xbox.c blocks: it asks Microsoft for a code and then polls
+ * for up to fifteen minutes while someone enters it on a phone. That cannot
+ * happen on the render thread, so it runs on its own and reports progress
+ * through a callback, which copies into this struct under a mutex. The screen
+ * reads the same struct each frame.
+ *
+ * `qr_url` is what the QR encodes, and is preferred over `url` when Microsoft
+ * sends a verification_uri_complete - that one carries the code already, so a
+ * phone that scans it has nothing left to type. */
+typedef struct XboxView {
+    SDL_mutex  *mu;
+    SDL_Thread *th;
+    int   busy;            /* a sign-in is in flight */
+    int   stage;           /* XcStage */
+    int   result;          /* -1 none yet, else xc_auth_signin's return */
+    int   stored;          /* a sign-in is already saved on this console */
+    char  code[64];
+    char  qr_url[512];
+    char  url[256];
+    char  detail[256];
+    XcAuth auth;
+} XboxView;
+
+static void xbox_progress(void *user, XcStage stage, const char *code,
+                          const char *url, const char *detail)
+{
+    XboxView *xv = user;
+    SDL_LockMutex(xv->mu);
+    xv->stage = (int)stage;
+    if (code) {
+        snprintf(xv->code, sizeof xv->code, "%s", code);
+    }
+    if (url) {
+        snprintf(xv->qr_url, sizeof xv->qr_url, "%s", url);
+    }
+    /* At the code stage `detail` is the plain URL to print; everywhere else it
+     * is a line of status. */
+    if (detail) {
+        if (stage == XC_STAGE_CODE) {
+            snprintf(xv->url, sizeof xv->url, "%s", detail);
+        } else {
+            snprintf(xv->detail, sizeof xv->detail, "%s", detail);
+        }
+    }
+    SDL_UnlockMutex(xv->mu);
+}
+
+static int SDLCALL xbox_thread(void *user)
+{
+    XboxView *xv = user;
+    XcAuth a;
+    int rc = xc_auth_signin_cb(&a, "PCC", xbox_progress, xv);
+
+    SDL_LockMutex(xv->mu);
+    xv->auth = a;
+    xv->result = rc;
+    xv->busy = 0;
+    xv->stored = xc_auth_have_stored();
+    if (rc == 0) {
+        xv->stage = (int)XC_STAGE_DONE;
+        snprintf(xv->detail, sizeof xv->detail,
+                 "Signed in. Streaming region %s, market %s.",
+                 a.region[0] ? a.region : "?", a.market[0] ? a.market : "?");
+    }
+    SDL_UnlockMutex(xv->mu);
+    return rc;
+}
+
+static void xbox_start(XboxView *xv)
+{
+    if (xv->busy) {
+        return;
+    }
+    /* A finished thread still holds resources until it is reaped. */
+    if (xv->th) {
+        SDL_WaitThread(xv->th, NULL);
+        xv->th = NULL;
+    }
+    SDL_LockMutex(xv->mu);
+    xv->busy = 1;
+    xv->result = -1;
+    xv->stage = (int)XC_STAGE_START;
+    xv->code[0] = '\0';
+    xv->qr_url[0] = '\0';
+    xv->url[0] = '\0';
+    snprintf(xv->detail, sizeof xv->detail, "Asking Microsoft for a code...");
+    SDL_UnlockMutex(xv->mu);
+
+    xv->th = SDL_CreateThread(xbox_thread, "pcc-xbox", xv);
+    if (!xv->th) {
+        SDL_LockMutex(xv->mu);
+        xv->busy = 0;
+        xv->stage = (int)XC_STAGE_FAILED;
+        snprintf(xv->detail, sizeof xv->detail, "Could not start the sign-in.");
+        SDL_UnlockMutex(xv->mu);
+    }
+}
+
 static void cloud_view_build(CloudView *cv, TTF_Font *f)
 {
     free_surfaces(cv->rows, PCC_CLOUD_MAX_TITLES);
@@ -502,6 +606,7 @@ int main(void)
     int have_text = 0;
     TTF_Font *fItem = NULL;    /* 40px: menu rows, host rows, prompts */
     TTF_Font *fSmall = NULL;   /* 24px: stats overlay, body text */
+    TTF_Font *fBig = NULL;     /* 96px: the Xbox sign-in code, read across a room */
     SDL_Surface *titleTx = NULL;
     SDL_Surface *chiakiTx = NULL;
     SDL_Surface *labelTx[NITEMS];
@@ -521,6 +626,7 @@ int main(void)
         TTF_Font *fTitle = TTF_OpenFont(FONT_PATH, 46);
         fItem  = TTF_OpenFont(FONT_PATH, 40);
         fSmall = TTF_OpenFont(FONT_PATH, 26);
+        fBig   = TTF_OpenFont(FONT_PATH, 96);
         if (fTitle && fItem) {
             titleTx = pcc_ui_render(fTitle, "PCC  -  Player Cloud Connect");
             for (int i = 0; i < NITEMS; i++) {
@@ -565,13 +671,18 @@ int main(void)
     Uint32 accent = SDL_MapRGB(s->format, 0xc8, 0x1b, 0xd8);
     Uint32 white  = SDL_MapRGB(s->format, 0xff, 0xff, 0xff);
 
-    const int rowW = 900, rowH = 80, gap = 10;
+    const int rowW = 900, rowH = 72, gap = 8;
     const int x = (SCR_W - rowW) / 2;
     const int y0 = 230;
 
     int sel = 0;
     int running = 1;
     int view = VIEW_MENU;
+    XboxView xv;
+    memset(&xv, 0, sizeof xv);
+    xv.result = -1;
+    xv.mu = SDL_CreateMutex();
+    xv.stored = xc_auth_have_stored();
     int setSel = 0;
     int settings_dirty = 0;
 
@@ -642,12 +753,14 @@ int main(void)
                         }
                         view = VIEW_STEAM;
                     } else if (sel == 4) {
+                        view = VIEW_XBOX;
+                    } else if (sel == 5) {
                         setSel = 0;
                         settings_build_rows(&set, fItem, setLabelTx, setValueTx);
                         view = VIEW_SETTINGS;
-                    } else if (sel == 5) {
-                        view = VIEW_HELP;
                     } else if (sel == 6) {
+                        view = VIEW_HELP;
+                    } else if (sel == 7) {
                         view = VIEW_ABOUT;
                     } else if (sel == NITEMS - 1) {
                         running = 0;
@@ -939,6 +1052,35 @@ int main(void)
                     sv.result = pcc_ui_render(fItem, stm);
                     pcc_notify(stm);
                 } else if (b == BTN_CIRCLE) {
+                    view = VIEW_MENU;
+                }
+                continue;
+            }
+
+            /* ---- Xbox sign-in ---- */
+            if (view == VIEW_XBOX) {
+                if (b == BTN_CROSS) {
+                    xbox_start(&xv);
+                } else if (b == BTN_SQUARE && !xv.busy) {
+                    /* Forgetting is the only way back to a different account,
+                     * and it is the thing to do before handing the console on. */
+                    if (pcc_ui_confirm(win, fItem, titleTx,
+                                       "Forget the saved Xbox sign-in?",
+                                       "The next sign-in will need a new code.")) {
+                        xc_auth_forget();
+                        SDL_LockMutex(xv.mu);
+                        xv.stored = xc_auth_have_stored();
+                        xv.result = -1;
+                        xv.stage = (int)XC_STAGE_START;
+                        xv.code[0] = '\0';
+                        snprintf(xv.detail, sizeof xv.detail,
+                                 "Saved sign-in forgotten.");
+                        SDL_UnlockMutex(xv.mu);
+                    }
+                    s = SDL_GetWindowSurface(win);
+                } else if (b == BTN_CIRCLE) {
+                    /* Leaving does not cancel it: the poll keeps running and
+                     * the screen picks up where it got to on the way back. */
                     view = VIEW_MENU;
                 }
                 continue;
@@ -1239,6 +1381,97 @@ int main(void)
                 }
             }
             pcc_ui_blit(s, sv.result, x - 180, SCR_H - 120);
+        } else if (view == VIEW_XBOX) {
+            /* One read of the shared state per frame. */
+            SDL_LockMutex(xv.mu);
+            int stage = xv.stage, busy = xv.busy, stored = xv.stored;
+            int result = xv.result;
+            char code[64], qr_url[512], url[256], detail[256];
+            snprintf(code, sizeof code, "%s", xv.code);
+            snprintf(qr_url, sizeof qr_url, "%s", xv.qr_url);
+            snprintf(url, sizeof url, "%s", xv.url);
+            snprintf(detail, sizeof detail, "%s", xv.detail);
+            SDL_UnlockMutex(xv.mu);
+
+            char hdr[220];
+            if (busy && code[0]) {
+                snprintf(hdr, sizeof hdr,
+                         "Sign in to Xbox - scan the code or type it in."
+                         "   Circle: back");
+            } else if (busy) {
+                snprintf(hdr, sizeof hdr, "Signing in...   Circle: back");
+            } else if (stored) {
+                snprintf(hdr, sizeof hdr,
+                         "This console is signed in to Xbox."
+                         "   Cross: sign in again   Square: forget   Circle: back");
+            } else {
+                snprintf(hdr, sizeof hdr,
+                         "Not signed in.   Cross: sign in   Circle: back");
+            }
+            SDL_Surface *h = pcc_ui_render(fSmall, hdr);
+            if (h) {
+                pcc_ui_blit(s, h, x - 180, y0 - 40);
+                SDL_FreeSurface(h);
+            }
+
+            if (code[0] && busy) {
+                /* The QR on the left, the code beside it. Both, because a
+                 * camera that will not focus leaves only the code, and a code
+                 * read off a television and retyped is the worst part of this
+                 * whole flow. */
+                int side = pcc_qr_draw(s, qr_url[0] ? qr_url : url,
+                                       x - 180, y0 + 30, 8);
+                int tx = x - 180 + (side ? side + 60 : 0);
+
+                SDL_Surface *big = pcc_ui_render(fBig ? fBig : fItem, code);
+                if (big) {
+                    pcc_ui_blit(s, big, tx, y0 + 60);
+                    SDL_FreeSurface(big);
+                }
+                char line[300];
+                snprintf(line, sizeof line, "Go to  %s",
+                         url[0] ? url : "https://www.microsoft.com/link");
+                SDL_Surface *u = pcc_ui_render(fItem, line);
+                if (u) {
+                    pcc_ui_blit(s, u, tx, y0 + 190);
+                    SDL_FreeSurface(u);
+                }
+                if (!side) {
+                    SDL_Surface *w = pcc_ui_render(fSmall,
+                        "(The code would not fit in a QR - type it instead.)");
+                    if (w) {
+                        pcc_ui_blit(s, w, tx, y0 + 240);
+                        SDL_FreeSurface(w);
+                    }
+                }
+            }
+
+            /* Status, and what the account turned out to allow. */
+            if (detail[0]) {
+                SDL_Surface *d = pcc_ui_render(fItem, detail);
+                if (d) {
+                    pcc_ui_blit(s, d, x - 180, SCR_H - 260);
+                    SDL_FreeSurface(d);
+                }
+            }
+            if (fSmall) {
+                const char *note;
+                if (result == 2) {
+                    note = "The sign-in worked. Cloud streaming needs a Game "
+                           "Pass plan that includes it.";
+                } else if (stage == (int)XC_STAGE_DONE) {
+                    note = "Kept on this console, so there is no code next "
+                           "time. Square forgets it.";
+                } else {
+                    note = "The code is entered on a phone or a computer, not "
+                           "here. Nothing is typed on the console.";
+                }
+                SDL_Surface *n = pcc_ui_render(fSmall, note);
+                if (n) {
+                    pcc_ui_blit(s, n, x - 180, SCR_H - 200);
+                    SDL_FreeSurface(n);
+                }
+            }
         } else if (view == VIEW_HELP) {
             /* Tighter leading than the other text screens: this one is long,
              * and splitting it over two pages would bury the thing people came
@@ -1277,8 +1510,22 @@ int main(void)
     free_surfaces(sv.rows, PCC_STEAM_MAX_HOSTS);
     if (sv.result) SDL_FreeSurface(sv.result);
     if (sv.started) pcc_steam_fini(&sv.st);
+    /* A sign-in still polling cannot be interrupted - curl is inside a
+     * blocking request - so it is detached rather than waited for, and the
+     * mutex is left alive for it. The process is about to end anyway. */
+    if (xv.th) {
+        if (xv.busy) {
+            SDL_DetachThread(xv.th);
+        } else {
+            SDL_WaitThread(xv.th, NULL);
+            SDL_DestroyMutex(xv.mu);
+        }
+    } else if (xv.mu) {
+        SDL_DestroyMutex(xv.mu);
+    }
     if (fItem) TTF_CloseFont(fItem);
     if (fSmall) TTF_CloseFont(fSmall);
+    if (fBig) TTF_CloseFont(fBig);
     if (have_text) TTF_Quit();
     if (pad) SDL_JoystickClose(pad);
     pcc_notify("PCC: closed");

@@ -61,7 +61,7 @@ IHS_INC := -I$(IHS_SRC)/include -I$(IHS_SRC)/src/hid/sdl/include \
            -I$(IHS_BUILD)/src/hid/sdl/gen_include
 IHS_DEP_LIBS := -lprotobuf-c -lmbedcrypto
 
-CFLAGS := -Wall -Werror -g
+CFLAGS := -Wall -Werror -g -Ithird_party/qrcodegen
 # -Wno-unknown-pragmas: ihslib's own public hid.h carries a CLion "#pragma ide"
 # that clang does not know, and -Werror would reject it. Everything else stays
 # strict.
@@ -92,6 +92,12 @@ SRCS := $(wildcard src/*.c)
 OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
 FFDEC_OBJ := $(BUILD)/ffmpegdecoder.o
 
+# nayuki's QR encoder (MIT), vendored whole: one C file, no allocation of its
+# own, no build system. PCC draws the sign-in URL as a QR so a phone's camera
+# does the typing. Third-party, so -Werror comes off; its own warnings stay.
+QR_SRC := third_party/qrcodegen/qrcodegen.c
+QR_OBJ := $(BUILD)/qrcodegen.o
+
 all: $(ELF)
 
 # PCC sources: our strict flags (-Wall -Werror).
@@ -102,10 +108,13 @@ $(BUILD)/%.o: src/%.c | $(BUILD)
 $(FFDEC_OBJ): $(FFDEC_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Wno-error -c -o $@ $<
 
+$(QR_OBJ): $(QR_SRC) | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-error -c -o $@ $<
+
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(ELF): $(OBJS) $(FFDEC_OBJ)
+$(ELF): $(OBJS) $(FFDEC_OBJ) $(QR_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LIBS)
 
 clean:

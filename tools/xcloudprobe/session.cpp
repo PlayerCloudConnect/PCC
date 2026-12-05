@@ -39,6 +39,14 @@
 #include <thread>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <rtc/rtc.hpp>
 
 extern "C" {
@@ -49,7 +57,7 @@ extern "C" {
  * one. Their header, our warning: silence it just here. */
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
-#include "xcauth.h"
+#include "pcc_xbox.h"
 #pragma clang diagnostic pop
 }
 
@@ -178,34 +186,113 @@ struct Session {
     }
 };
 
-/* Up to `want` title ids the account can stream. */
-static std::vector<std::string> list_titles(const Session &s, int want)
+/* What the account may do with a title. /v2/titles is the whole xCloud
+ * catalogue in alphabetical order, NOT a library: asking for a session on an
+ * arbitrary entry gets NoEntitlement. The right to play comes from
+ * details.hasEntitlement (bought, or free in the store) or from
+ * details.userPrograms - a program other than F2P means a subscription covers
+ * it, and FERDINAND is the ad-supported free tier.
+ *
+ * FERDINAND deliberately does not count as playable here. psbox found that an
+ * account with no subscription carries it on the whole catalogue, so treating
+ * it as a right to play makes everything look playable and nothing start. */
+struct TitleInfo {
+    std::string id;
+    bool entitled = false;   /* the account's own: bought, or free in store */
+    bool subscription = false;
+    bool f2p = false;
+    bool free_tier = false;  /* FERDINAND, which proves nothing */
+
+    bool playable() const { return entitled || subscription || f2p; }
+};
+
+/* One page of /v2/titles. Returns the continuation token, or empty. */
+static std::string titles_page(const Session &s, const std::string &ct,
+                               std::vector<TitleInfo> &out)
 {
-    std::vector<std::string> ids;
-    std::string url = std::string(s.auth.base_uri) + "/v2/titles?mr="
-                      + std::to_string(want);
+    std::string url = std::string(s.auth.base_uri) + "/v2/titles?mr=200";
+    if (!ct.empty()) {
+        char *esc = curl_easy_escape(nullptr, ct.c_str(), 0);
+        if (esc) {
+            url += "&ct=" + std::string(esc);
+            curl_free(esc);
+        }
+    }
     XcBuf b = { nullptr, 0 };
     long st = s.call("GET", url, nullptr, &b);
     if (st != 200 || !b.data) {
         say("  title list failed, HTTP %ld", st);
         xc_buf_free(&b);
-        return ids;
+        return std::string();
     }
     json_object *j = json_tokener_parse(b.data);
     json_object *results = xc_jobj(j, "results");
     if (results && json_object_get_type(results) == json_type_array) {
         size_t n = json_object_array_length(results);
         for (size_t i = 0; i < n; i++) {
-            char id[128];
-            if (xc_jstr(json_object_array_get_idx(results, i), "titleId",
-                        id, sizeof id) && id[0]) {
-                ids.push_back(id);
+            json_object *e = json_object_array_get_idx(results, i);
+            TitleInfo ti;
+            char id[128] = { 0 };
+            if (!xc_jstr(e, "titleId", id, sizeof id) || !id[0]) {
+                continue;
             }
+            ti.id = id;
+            json_object *d = xc_jobj(e, "details");
+            ti.entitled = xc_jbool(d, "hasEntitlement")
+                          || xc_jbool(d, "isFreeInStore");
+            json_object *programs = xc_jobj(d, "userPrograms");
+            if (programs && json_object_get_type(programs) == json_type_array) {
+                size_t pn = json_object_array_length(programs);
+                for (size_t k = 0; k < pn; k++) {
+                    const char *name = json_object_get_string(
+                        json_object_array_get_idx(programs, k));
+                    if (!name) {
+                        continue;
+                    }
+                    if (strcmp(name, "FERDINAND") == 0) {
+                        ti.free_tier = true;
+                    } else if (strcmp(name, "F2P") == 0) {
+                        ti.f2p = true;
+                    } else {
+                        ti.subscription = true;
+                    }
+                }
+            }
+            out.push_back(std::move(ti));
         }
     }
+    char next[512] = { 0 };
+    xc_jstr(j, "continuationToken", next, sizeof next);
     if (j) json_object_put(j);
     xc_buf_free(&b);
-    return ids;
+    return next;
+}
+
+/* The whole catalogue, paged. Stops early once there is something to try. */
+static std::vector<TitleInfo> list_titles(const Session &s)
+{
+    std::vector<TitleInfo> all;
+    std::string ct;
+    for (int page = 0; page < 20; page++) {
+        size_t before = all.size();
+        std::string next = titles_page(s, ct, all);
+        if (all.size() == before) {
+            break;  /* an empty page is the end, whatever the token says */
+        }
+        int playable = 0;
+        for (const auto &ti : all) {
+            if (ti.playable()) {
+                playable++;
+            }
+        }
+        say("  page %d: %zu titles so far, %d playable", page + 1, all.size(),
+            playable);
+        if (playable >= 5 || next.empty() || next == ct) {
+            break;
+        }
+        ct = next;
+    }
+    return all;
 }
 
 /* POST /v5/sessions/cloud/play. Fills s.path. */
@@ -396,6 +483,349 @@ struct Ice {
     int         mline = 0;
 };
 
+/* The space-separated fields of "candidate:<foundation> <component> <proto>
+ * <priority> <address> <port> typ <type> ...". */
+static std::vector<std::string> candidate_fields(const std::string &c)
+{
+    std::vector<std::string> parts;
+    size_t p = 0;
+    while (p < c.size()) {
+        size_t e = c.find(' ', p);
+        if (e == std::string::npos) {
+            e = c.size();
+        }
+        parts.push_back(c.substr(p, e - p));
+        p = e + 1;
+    }
+    return parts;
+}
+
+/* xCloud's servers advertise themselves as Teredo addresses - IPv4 wrapped in
+ * IPv6, 2001:0::/32 - and a client bound to 0.0.0.0 cannot send to one. On
+ * this console the attempt fails with EPERM, which is what "juice: Send
+ * failed, errno=1" was.
+ *
+ * Teredo buries the real endpoint in the address: bytes 10-11 are the UDP port
+ * and 12-15 the IPv4 address, both stored inverted. Dig them out and the
+ * server becomes an ordinary IPv4 candidate. */
+/* An address family and a kind, with no address: enough to tell an IPv6
+ * candidate from an IPv4 one, which is the question, without putting
+ * Microsoft's hosts or this console's public address in the log. */
+static const char *addr_family(const std::string &addr)
+{
+    struct in6_addr a6;
+    struct in_addr a4;
+    if (inet_pton(AF_INET, addr.c_str(), &a4) == 1) {
+        return "IPv4";
+    }
+    if (inet_pton(AF_INET6, addr.c_str(), &a6) == 1) {
+        return "IPv6";
+    }
+    return "name";
+}
+
+/* Enough about an address to reason about routing, without the address: for
+ * IPv4 whether it is a private range (a datacentre host candidate nobody
+ * outside can reach), and for IPv6 only the /32 prefix, which says how the
+ * address is ENCODED. The prefix is the whole question - 2001:0 is Teredo,
+ * 2002 is 6to4, ::ffff: is a mapped IPv4, and each buries a real IPv4
+ * endpoint somewhere different. */
+static std::string addr_shape(const std::string &addr)
+{
+    struct in_addr a4;
+    if (inet_pton(AF_INET, addr.c_str(), &a4) == 1) {
+        uint32_t h = ntohl(a4.s_addr);
+        bool priv = (h >> 24) == 10
+                    || (h >> 20) == ((172u << 4) | 1)
+                    || (h >> 16) == ((192u << 8) | 168)
+                    || (h >> 22) == ((100u << 14) | (64u << 8) >> 2);
+        /* 100.64/10 is carrier-grade NAT; the shift above is awkward, so
+         * check it plainly. */
+        priv = priv || ((h >> 24) == 100 && ((h >> 16) & 0xff) >= 64
+                        && ((h >> 16) & 0xff) <= 127);
+        return priv ? "IPv4 private" : "IPv4 public";
+    }
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, addr.c_str(), &a6) == 1) {
+        const uint8_t *b = reinterpret_cast<const uint8_t *>(&a6);
+        char s[64];
+        std::snprintf(s, sizeof s, "IPv6 prefix %02x%02x:%02x%02x::",
+                      b[0], b[1], b[2], b[3]);
+        return s;
+    }
+    return "not an address";
+}
+
+/* Can this console send a UDP datagram to that endpoint at all? libjuice's
+ * "Send failed, errno=1" is EPERM, which is the network stack refusing rather
+ * than the packet being lost - so ask with a plain socket, which has nothing
+ * to do with ICE, and see whether the refusal follows the address family. */
+static void udp_send_test(const char *what, const char *ip, int port)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        say("  udp test %-14s socket() failed, errno=%d", what, errno);
+        return;
+    }
+    struct sockaddr_in to;
+    std::memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, ip, &to.sin_addr) != 1) {
+        say("  udp test %-14s not an IPv4 address", what);
+        close(fd);
+        return;
+    }
+    const char payload[4] = { 0, 1, 0, 0 };
+    ssize_t n = sendto(fd, payload, sizeof payload, 0,
+                       (struct sockaddr *)&to, sizeof to);
+    if (n == (ssize_t)sizeof payload) {
+        say("  udp test %-14s sent %zd bytes to port %d  OK", what, n, port);
+    } else {
+        say("  udp test %-14s FAILED, errno=%d", what, errno);
+    }
+    close(fd);
+}
+
+/* The same send, but from a dual-stack IPv6 socket to the IPv4 destination
+ * written as ::ffff:a.b.c.d - which is exactly what libjuice does when its
+ * socket is AF_INET6. If this is the call that fails where the plain AF_INET
+ * one succeeded, then the EPERM is the v4-mapped path and nothing else. */
+static void udp_send_test_v4mapped(const char *ip, int port)
+{
+    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        say("  udp test %-14s socket(AF_INET6) failed, errno=%d - no IPv6 "
+            "sockets on this console at all", "v4-mapped", errno);
+        return;
+    }
+    int off = 0;
+    if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off) != 0) {
+        say("  udp test %-14s could not clear V6ONLY, errno=%d", "v4-mapped",
+            errno);
+    }
+    struct sockaddr_in6 to;
+    std::memset(&to, 0, sizeof to);
+    to.sin6_family = AF_INET6;
+    to.sin6_port = htons((uint16_t)port);
+    /* ::ffff:a.b.c.d by hand, so there is no doubt what is being sent to. */
+    uint8_t *b = reinterpret_cast<uint8_t *>(&to.sin6_addr);
+    b[10] = 0xff;
+    b[11] = 0xff;
+    struct in_addr v4;
+    if (inet_pton(AF_INET, ip, &v4) != 1) {
+        close(fd);
+        return;
+    }
+    std::memcpy(b + 12, &v4, 4);
+
+    const char payload[4] = { 0, 1, 0, 0 };
+    ssize_t n = sendto(fd, payload, sizeof payload, 0,
+                       (struct sockaddr *)&to, sizeof to);
+    if (n == (ssize_t)sizeof payload) {
+        say("  udp test %-14s sent %zd bytes to port %d  OK", "v4-mapped", n,
+            port);
+    } else {
+        say("  udp test %-14s FAILED, errno=%d  <-- this is libjuice's path",
+            "v4-mapped", errno);
+    }
+    close(fd);
+}
+
+/* Is there a route to a genuine IPv6 address from this console? The service
+ * offers one, and if it is reachable then an IPv4-only ICE agent is leaving
+ * the working path on the table. Returns true if the datagram left. */
+static bool udp_send_test_v6(const char *ip6, int port)
+{
+    int fd = socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        say("  udp test %-16s socket(AF_INET6) failed, errno=%d", "real IPv6",
+            errno);
+        return false;
+    }
+    struct sockaddr_in6 to;
+    std::memset(&to, 0, sizeof to);
+    to.sin6_family = AF_INET6;
+    to.sin6_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET6, ip6, &to.sin6_addr) != 1) {
+        close(fd);
+        return false;
+    }
+    const char payload[4] = { 0, 1, 0, 0 };
+    ssize_t n = sendto(fd, payload, sizeof payload, 0,
+                       (struct sockaddr *)&to, sizeof to);
+    bool ok = n == (ssize_t)sizeof payload;
+    say("  udp test %-16s %s", "real IPv6",
+        ok ? "sent OK - this network has IPv6"
+           : ("FAILED, errno=" + std::to_string(errno)
+              + " - no IPv6 route from here").c_str());
+    close(fd);
+    return ok;
+}
+
+/* libjuice's socket is not a bare one: before it ever sends, it sets the
+ * don't-fragment flag, asks for 1 MiB buffers, switches to non-blocking and
+ * binds explicitly. A bare AF_INET socket reaches this server happily, so the
+ * refusal has to come from one of those. Apply them one at a time and see
+ * which turns a working send into EPERM.
+ *
+ * (On a console the libc is FreeBSD-derived, so libjuice takes its
+ * NO_PMTUDISC branch and the flag it sets is IP_DONTFRAG.) */
+enum {
+    OPT_DONTFRAG = 1 << 0,
+    OPT_BUFFERS  = 1 << 1,
+    OPT_NONBLOCK = 1 << 2,
+    OPT_BIND     = 1 << 3,
+};
+
+static void udp_option_test(const char *what, int opts, const char *ip, int port)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        say("  opt test %-16s socket() failed, errno=%d", what, errno);
+        return;
+    }
+    std::string notes;
+
+    if (opts & OPT_DONTFRAG) {
+#ifdef IP_DONTFRAG
+        int on = 1;
+        if (setsockopt(fd, IPPROTO_IP, IP_DONTFRAG, &on, sizeof on) != 0) {
+            notes += " (IP_DONTFRAG refused, errno=" + std::to_string(errno) + ")";
+        }
+#else
+        notes += " (no IP_DONTFRAG here)";
+#endif
+    }
+    if (opts & OPT_BUFFERS) {
+        int sz = 1 * 1024 * 1024;
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz) != 0
+            || setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz) != 0) {
+            notes += " (buffers refused, errno=" + std::to_string(errno) + ")";
+        }
+    }
+    if (opts & OPT_NONBLOCK) {
+        int nbio = 1;
+        if (ioctl(fd, FIONBIO, &nbio) != 0) {
+            notes += " (FIONBIO refused, errno=" + std::to_string(errno) + ")";
+        }
+    }
+    if (opts & OPT_BIND) {
+        struct sockaddr_in any;
+        std::memset(&any, 0, sizeof any);
+        any.sin_family = AF_INET;
+        any.sin_addr.s_addr = htonl(INADDR_ANY);
+        any.sin_port = 0;
+        if (bind(fd, (struct sockaddr *)&any, sizeof any) != 0) {
+            notes += " (bind refused, errno=" + std::to_string(errno) + ")";
+        }
+    }
+
+    struct sockaddr_in to;
+    std::memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, ip, &to.sin_addr) != 1) {
+        close(fd);
+        return;
+    }
+    /* A STUN-sized payload, not four bytes: size is one more thing that could
+     * matter, so take it out of the comparison. */
+    char payload[120];
+    std::memset(payload, 0, sizeof payload);
+    payload[1] = 1;
+    ssize_t n = sendto(fd, payload, sizeof payload, 0,
+                       (struct sockaddr *)&to, sizeof to);
+    if (n == (ssize_t)sizeof payload) {
+        say("  opt test %-16s OK%s", what, notes.c_str());
+    } else {
+        say("  opt test %-16s FAILED, errno=%d%s  <-- found it", what, errno,
+            notes.c_str());
+    }
+    close(fd);
+}
+
+static void udp_option_matrix(const char *ip, int port)
+{
+    udp_option_test("bare", 0, ip, port);
+    udp_option_test("dontfrag", OPT_DONTFRAG, ip, port);
+    udp_option_test("buffers", OPT_BUFFERS, ip, port);
+    udp_option_test("nonblock", OPT_NONBLOCK, ip, port);
+    udp_option_test("bind", OPT_BIND, ip, port);
+    udp_option_test("juice recipe",
+                    OPT_DONTFRAG | OPT_BUFFERS | OPT_NONBLOCK | OPT_BIND, ip,
+                    port);
+}
+
+/* What libjuice asks for when it opens its socket. It takes the first family
+ * this returns, preferring IPv6 - so if an IPv6 entry comes back for
+ * "0.0.0.0", that is how it ends up on a socket it cannot send from. */
+static void report_bind_families(void)
+{
+    struct addrinfo hints;
+    std::memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+    hints.ai_flags = AI_PASSIVE | AI_NUMERICSERV;
+    struct addrinfo *list = nullptr;
+    int rc = getaddrinfo("0.0.0.0", "0", &hints, &list);
+    if (rc != 0) {
+        say("  bind lookup: getaddrinfo(\"0.0.0.0\") rc=%d", rc);
+        return;
+    }
+    std::string families;
+    for (struct addrinfo *ai = list; ai; ai = ai->ai_next) {
+        families += (families.empty() ? "" : ", ");
+        families += ai->ai_family == AF_INET    ? "AF_INET"
+                    : ai->ai_family == AF_INET6 ? "AF_INET6"
+                                                : "other";
+    }
+    say("  bind lookup: \"0.0.0.0\" resolves to %s", families.c_str());
+    freeaddrinfo(list);
+}
+
+static const char *decode_v6_to_v4(const std::string &addr, std::string &ipv4,
+                                   int &port)
+{
+    struct in6_addr a;
+    std::memset(&a, 0, sizeof a);
+    if (inet_pton(AF_INET6, addr.c_str(), &a) != 1) {
+        return nullptr;
+    }
+    const uint8_t *b = reinterpret_cast<const uint8_t *>(&a);
+    char s[16];
+    port = 0;
+
+    /* Teredo, 2001:0::/32: bytes 10-11 the UDP port and 12-15 the IPv4
+     * address, both stored inverted. */
+    if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) {
+        port = (uint16_t)(~((b[10] << 8) | b[11]));
+        std::snprintf(s, sizeof s, "%u.%u.%u.%u", b[12] ^ 0xff, b[13] ^ 0xff,
+                      b[14] ^ 0xff, b[15] ^ 0xff);
+        ipv4 = s;
+        return "teredo";
+    }
+    /* 6to4, 2002::/16: bytes 2-5 are the IPv4 address, plainly. */
+    if (b[0] == 0x20 && b[1] == 0x02) {
+        std::snprintf(s, sizeof s, "%u.%u.%u.%u", b[2], b[3], b[4], b[5]);
+        ipv4 = s;
+        return "6to4";
+    }
+    /* An IPv4-mapped or IPv4-compatible address: ::ffff:a.b.c.d and ::a.b.c.d.
+     * The first ten bytes are zero either way. */
+    bool zero = true;
+    for (int i = 0; i < 10; i++) {
+        zero = zero && b[i] == 0;
+    }
+    if (zero && (b[10] == 0xff || b[10] == 0x00)) {
+        std::snprintf(s, sizeof s, "%u.%u.%u.%u", b[12], b[13], b[14], b[15]);
+        ipv4 = s;
+        return "v4-mapped";
+    }
+    return nullptr;
+}
+
 static bool send_candidates(const Session &s, const std::vector<Ice> &cands)
 {
     json_object *list = json_object_new_array();
@@ -448,6 +878,32 @@ static std::vector<Ice> poll_candidates(const Session &s)
     if (j) json_object_put(j);
     xc_buf_free(&b);
     return out;
+}
+
+/* Polls {session}/state until it reads `want`, or gives up. Prints each
+ * change, so the queue is visible rather than a silent wait. */
+static bool wait_for_state(const Session &s, const char *want, int seconds)
+{
+    std::string state, err;
+    for (int i = 0; i < seconds; i += 2) {
+        std::string now = session_state(s, err);
+        if (!now.empty() && now != state) {
+            state = now;
+            say("  state %s", state.c_str());
+        }
+        if (state == want) {
+            return true;
+        }
+        if (state == "Failed") {
+            say("RESULT: the service failed the session%s%s",
+                err.empty() ? "" : ": ", err.c_str());
+            return false;
+        }
+        sleep_ms(2000);
+    }
+    say("RESULT: timed out waiting for %s (last state %s).", want,
+        state.empty() ? "none" : state.c_str());
+    return false;
 }
 
 static void stop_session(const Session &s)
@@ -624,24 +1080,63 @@ int main()
 
     /* ---- a title to try ---- */
     say("asking what this account can stream");
-    std::vector<std::string> titles = list_titles(s, 25);
-    if (titles.empty()) {
-        say("RESULT: the account has nothing to stream (no entitlements and no "
-            "Game Pass titles came back).");
+    std::vector<TitleInfo> catalogue = list_titles(s);
+    if (catalogue.empty()) {
+        say("RESULT: the title list came back empty.");
         curl_global_cleanup();
         return 1;
     }
-    say("  %zu title(s) available", titles.size());
+
+    int n_entitled = 0, n_sub = 0, n_f2p = 0, n_free = 0;
+    for (const auto &ti : catalogue) {
+        n_entitled += ti.entitled;
+        n_sub += ti.subscription;
+        n_f2p += ti.f2p;
+        n_free += ti.free_tier;
+    }
+    say("  %zu title(s) in the catalogue: %d entitled, %d by subscription, "
+        "%d free-to-play, %d on the ad-supported tier", catalogue.size(),
+        n_entitled, n_sub, n_f2p, n_free);
+
+    /* Entitled first - the account's own games are the surest bet - then
+     * whatever a subscription covers, then free-to-play. */
+    std::vector<const TitleInfo *> candidates;
+    for (int pass = 0; pass < 3; pass++) {
+        for (const auto &ti : catalogue) {
+            bool want = (pass == 0 && ti.entitled)
+                        || (pass == 1 && !ti.entitled && ti.subscription)
+                        || (pass == 2 && !ti.entitled && !ti.subscription && ti.f2p);
+            if (want) {
+                candidates.push_back(&ti);
+            }
+        }
+    }
+    if (candidates.empty()) {
+        say("RESULT: nothing in the catalogue is playable by this account. The "
+            "sign-in and the service both work - this is what the account's "
+            "plan covers, not a fault in the code. Cloud streaming needs Game "
+            "Pass Ultimate (or a title that is free-to-play).");
+        if (n_free > 0) {
+            say("  %d title(s) carry FERDINAND, the ad-supported free tier. "
+                "That is listed on the whole catalogue for an account without "
+                "a subscription, so it is not a right to play.", n_free);
+        }
+        curl_global_cleanup();
+        return 2;
+    }
 
     /* ---- a session ---- */
     long status = 0;
     bool started = false;
-    for (size_t i = 0; i < titles.size() && i < 3 && !started; i++) {
-        say("asking for a session on title %s", titles[i].c_str());
-        started = start_session(s, titles[i], &status);
+    for (size_t i = 0; i < candidates.size() && i < 5 && !started; i++) {
+        const TitleInfo *ti = candidates[i];
+        say("asking for a session on title %s (%s)", ti->id.c_str(),
+            ti->entitled ? "entitled" : ti->subscription ? "subscription"
+                                                         : "free-to-play");
+        started = start_session(s, ti->id, &status);
         if (!started && status == 429) {
-            say("RESULT: HTTP 429 - the service is rate-limiting or the account "
-                "already has a session running. Try again in a minute.");
+            say("RESULT: HTTP 429 - the service is rate-limiting, or the "
+                "account already has a session running. Try again shortly.");
             curl_global_cleanup();
             return 1;
         }
@@ -655,31 +1150,9 @@ int main()
 
     int exit_code = 1;
     try {
-        /* ---- wait for the servers ---- */
+        /* ---- wait for a server ---- */
         say("waiting for the session to be ready");
-        std::string state, state_err;
-        bool ready = false;
-        for (int i = 0; i < 90 && !ready; i++) {
-            std::string now = session_state(s, state_err);
-            if (now != state && !now.empty()) {
-                state = now;
-                say("  state %s", state.c_str());
-            }
-            if (state == "ReadyToConnect" || state == "Provisioned") {
-                ready = true;
-            } else if (state == "Failed") {
-                say("RESULT: the service failed to provision the session%s%s",
-                    state_err.empty() ? "" : ": ", state_err.c_str());
-                stop_session(s);
-                curl_global_cleanup();
-                return 1;
-            } else {
-                sleep_ms(2000);
-            }
-        }
-        if (!ready) {
-            say("RESULT: timed out waiting for a server (last state %s).",
-                state.empty() ? "none" : state.c_str());
+        if (!wait_for_state(s, "ReadyToConnect", 180)) {
             stop_session(s);
             curl_global_cleanup();
             return 1;
@@ -701,16 +1174,34 @@ int main()
             curl_global_cleanup();
             return 1;
         }
-        say("  connected");
+        say("  connect accepted");
+
+        /* The connect step does not finish the job. Measured: the session is
+         * still ReadyToConnect right after it, and the SDP exchange is refused
+         * with SessionNotConnectable ("only supported for provisioned
+         * sessions") until the state reaches Provisioned. So wait again. */
+        say("waiting for the session to be provisioned");
+        if (!wait_for_state(s, "Provisioned", 180)) {
+            stop_session(s);
+            curl_global_cleanup();
+            return 1;
+        }
 
         /* ---- WebRTC ---- */
-        rtc::InitLogger(rtc::LogLevel::Warning);
+        /* Debug, because libjuice names the socket family it opened and
+         * every endpoint it sends a STUN message to. Guessing at which send
+         * got EPERM has cost three runs; this makes the library say it. */
+        rtc::InitLogger(rtc::LogLevel::Debug);
 
         rtc::Configuration config;
         config.disableAutoNegotiation = true;
-        /* Numeric, so libjuice has nothing to resolve: this console's
-         * getaddrinfo is the reason the first WebRTC probe failed. */
-        config.bindAddress = "0.0.0.0";
+        /* No bindAddress at all now. It was "0.0.0.0" because this
+         * console's getaddrinfo could not resolve anything else - and that
+         * got libjuice an IPv4-only socket, which cannot send to the IPv6
+         * candidate xCloud offers (EPERM). "::" does not resolve here
+         * either, so the fix went into libjuice instead: on Prospero it
+         * builds the wildcard sockaddr itself and prefers dual-stack. See
+         * scripts/patch-libjuice.py. Leaving this unset lets that choose. */
 
         auto pc = std::make_shared<rtc::PeerConnection>(config);
 
@@ -733,7 +1224,17 @@ int main()
             }
         });
         pc->onStateChange([&](rtc::PeerConnection::State st) {
-            say("  pc state %d", (int)st);
+            const char *name = st == rtc::PeerConnection::State::New ? "New"
+                               : st == rtc::PeerConnection::State::Connecting
+                                   ? "Connecting"
+                               : st == rtc::PeerConnection::State::Connected
+                                   ? "Connected"
+                               : st == rtc::PeerConnection::State::Disconnected
+                                   ? "Disconnected"
+                               : st == rtc::PeerConnection::State::Failed
+                                   ? "Failed"
+                                   : "Closed";
+            say("  pc state %s", name);
             if (st == rtc::PeerConnection::State::Connected) {
                 connected = true;
             }
@@ -850,6 +1351,12 @@ int main()
             }
         });
 
+        /* Before ICE: does internet UDP work here at all? A public STUN
+         * server is a harmless thing to ask. If this fails too then the
+         * problem is the console's UDP, not xCloud's candidates. */
+        udp_send_test("control/stun", "74.125.250.129", 19302);
+        report_bind_families();
+
         say("gathering ICE");
         pc->setLocalDescription(rtc::Description::Type::Offer);
         for (int i = 0; i < 100 && !gathered; i++) {
@@ -897,6 +1404,22 @@ int main()
             return 1;
         }
         say("  answer %zu bytes", answer.size());
+        /* The answer's own candidate lines. setRemoteDescription adds these,
+         * so they are in play whatever the /ice poll later says - which is
+         * worth knowing before concluding anything about which pair failed. */
+        for (size_t q = answer.find("a=candidate:"); q != std::string::npos;
+             q = answer.find("a=candidate:", q + 1)) {
+            size_t end = answer.find_first_of("\r\n", q);
+            std::vector<std::string> f = candidate_fields(
+                answer.substr(q + 2, (end == std::string::npos ? answer.size()
+                                                               : end)
+                                         - q - 2));
+            if (f.size() > 7) {
+                say("    answer candidate: %s %s, port %s, typ %s",
+                    f[2].c_str(), addr_shape(f[4]).c_str(), f[5].c_str(),
+                    f[7].c_str());
+            }
+        }
         /* Which codec it chose - useful, and not identifying. */
         for (size_t p = answer.find("a=rtpmap:"); p != std::string::npos;
              p = answer.find("a=rtpmap:", p + 1)) {
@@ -942,22 +1465,113 @@ int main()
         }
         std::vector<std::string> remote_mids = mids_in_order(answer);
         std::string bundle = remote_mids.empty() ? "0" : remote_mids.front();
-        int added = 0;
+        int added = 0, teredo = 0, skipped_v6 = 0;
+        bool ipv6_reachable = false, added_9002 = false;
         for (const auto &c : theirs) {
             if (c.candidate.find("end-of-candidates") != std::string::npos) {
                 continue;
             }
-            try {
-                pc->addRemoteCandidate(
-                    rtc::Candidate(c.candidate, c.mid.empty() ? bundle : c.mid));
-                added++;
-            } catch (const std::exception &e) {
-                say("  a candidate was rejected: %s", e.what());
+            std::string mid = c.mid.empty() ? bundle : c.mid;
+            auto add = [&](const std::string &cand) {
+                try {
+                    pc->addRemoteCandidate(rtc::Candidate(cand, mid));
+                    added++;
+                } catch (const std::exception &e) {
+                    say("  a candidate was rejected: %s", e.what());
+                }
+            };
+
+            /* An unreachable Teredo address becomes two reachable IPv4 ones:
+             * the port it encodes, and 9002, which is where xCloud listens.
+             * psbox sends both because the encoded port is not always the one
+             * that answers. */
+            std::vector<std::string> parts = candidate_fields(c.candidate);
+            /* What kind of candidate it is, which is what decides whether the
+             * console can even address it. */
+            if (parts.size() > 7) {
+                say("  remote candidate: %s %s, port %s, typ %s",
+                    parts[2].c_str(), addr_shape(parts[4]).c_str(),
+                    parts[5].c_str(), parts[7].c_str());
+                if (strcmp(addr_family(parts[4]), "IPv4") == 0) {
+                    int pt = atoi(parts[5].c_str());
+                    udp_send_test("that server", parts[4].c_str(), pt);
+                    udp_send_test_v4mapped(parts[4].c_str(), pt);
+                    udp_option_matrix(parts[4].c_str(), pt);
+                }
+            }
+
+            /* An IPv6 candidate this console cannot send to (EPERM, because
+             * the socket is IPv4) may still carry a usable IPv4 endpoint
+             * inside it. If it does, add that instead - on the port the
+             * address encodes, on the candidate's own port, and on 9002,
+             * which is where xCloud listens. */
+            std::string ipv4;
+            int port = 0;
+            const char *how = parts.size() > 4
+                                  ? decode_v6_to_v4(parts[4], ipv4, port)
+                                  : nullptr;
+            if (how) {
+                teredo++;
+                int own = parts.size() > 5 ? atoi(parts[5].c_str()) : 0;
+                say("  %s candidate -> IPv4 %s, trying ports %d, %d and 9002",
+                    how, addr_shape(ipv4).c_str(), port, own);
+                int tried[3] = { port, own, 9002 };
+                for (int k = 0; k < 3; k++) {
+                    if (tried[k] <= 0 || tried[k] > 65535) {
+                        continue;
+                    }
+                    if (k == 1 && tried[1] == tried[0]) {
+                        continue;
+                    }
+                    if (k == 2 && (tried[2] == tried[0] || tried[2] == tried[1])) {
+                        continue;
+                    }
+                    udp_send_test("decoded", ipv4.c_str(), tried[k]);
+                    add("a=candidate:" + std::to_string(20 + k)
+                        + " 1 UDP 1 " + ipv4 + " " + std::to_string(tried[k])
+                        + " typ host");
+                }
+                /* The IPv6 original is left out: adding it is what produced
+                 * the EPERM, and it cannot work on an IPv4 socket. */
+                continue;
+            }
+            /* An IPv6 candidate with no IPv4 inside it is useless here, and
+             * worse than useless: the console answers EPERM when libjuice
+             * tries to send to it, and a failing pair in the set is a good way
+             * to lose the one that would have worked. Skipped, and counted so
+             * the log still says it arrived. */
+            std::string raw_addr = parts.size() > 4 ? parts[4] : std::string();
+            if (strcmp(addr_family(raw_addr), "IPv6") == 0) {
+                /* Kept now, not skipped: the socket is dual-stack. Still
+                 * measured, because "the service offered IPv6" and "this
+                 * network can reach it" are different claims. */
+                ipv6_reachable = udp_send_test_v6(raw_addr.c_str(),
+                                                  parts.size() > 5
+                                                      ? atoi(parts[5].c_str())
+                                                      : 9002);
+                add(c.candidate);
+                continue;
+            }
+            add(c.candidate);
+            /* And the same host on 9002. psbox pairs every address it decodes
+             * with that port, which says it is where the service listens; the
+             * advertised port changes every session and has never answered. */
+            if (parts.size() > 5 && atoi(parts[5].c_str()) != 9002) {
+                say("  also trying %s on port 9002",
+                    addr_shape(raw_addr).c_str());
+                udp_option_test("9002", OPT_DONTFRAG | OPT_BIND,
+                                raw_addr.c_str(), 9002);
+                add("a=candidate:30 1 UDP 1 " + raw_addr + " 9002 typ host");
+                added_9002 = true;
             }
         }
-        /* Addresses are not printed: a candidate is the console's own public
-         * address and the server's. */
-        say("  %d remote candidate(s) added", added);
+        /* The addresses themselves stay here: they are the server's and the
+         * console's own public one. */
+        say("  %d remote candidate(s) added, %d decoded out of IPv6%s%s",
+            added, teredo,
+            ipv6_reachable ? ", IPv6 routes from here" : "",
+            added_9002 ? ", plus port 9002" : "");
+        (void)skipped_v6;
 
         /* ---- does anything arrive? ---- */
         say("waiting for the connection and the picture");

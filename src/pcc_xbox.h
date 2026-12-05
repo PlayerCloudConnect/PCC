@@ -1,14 +1,20 @@
-/* xcauth - the Xbox Cloud sign-in chain and the HTTP it needs, shared by the
- * probes that use it (authprobe proves the chain; sessionprobe goes on to open
- * a real session).
+/* pcc_xbox - the Xbox Cloud sign-in chain and the HTTP it needs.
+ *
+ * One implementation, used by three things: PCC's own sign-in screen, which
+ * shows the code and a QR on the TV; authprobe, which proves the chain works;
+ * and sessionprobe, which goes on to open a real session. Two copies of an
+ * auth chain drift apart, so there is one.
+ *
+ * Deliberately free of SDL and of anything graphical: the caller supplies a
+ * progress callback and decides how to draw it. PCC runs this on a thread.
  *
  * ON PRINTING: nothing here ever prints a token, a gamertag, an XUID or a game
  * name. A probe's output travels back over the socat stream to whoever ran it,
  * and none of those is needed to tell whether something works - so what comes
  * out is statuses, lengths, region names and counts. Keep it that way.
  */
-#ifndef XCAUTH_H
-#define XCAUTH_H
+#ifndef PCC_XBOX_H
+#define PCC_XBOX_H
 
 #include <stddef.h>
 
@@ -79,13 +85,40 @@ const char *xc_device_info(void);
 
 /* ----- the chain -------------------------------------------------------- */
 
+/* Where the sign-in has got to, for a caller that is drawing it. */
+typedef enum XcStage {
+    XC_STAGE_START,    /* asking Microsoft for a code */
+    XC_STAGE_CODE,     /* `code` and `url` are set: show them */
+    XC_STAGE_WAITING,  /* still waiting for the user; `detail` says how long */
+    XC_STAGE_TOKENS,   /* they signed in; exchanging tokens */
+    XC_STAGE_DONE,
+    XC_STAGE_FAILED    /* `detail` says why, in words fit for a screen */
+} XcStage;
+
+/* Called from whatever thread the chain is running on, so a caller that draws
+ * from another one must lock. `code`, `url` and `detail` may be NULL and are
+ * only valid for the duration of the call: copy what you need. */
+typedef void (*XcProgress)(void *user, XcStage stage, const char *code,
+                           const char *url, const char *detail);
+
 /* Signs in and fills `a`. Uses the stored refresh token when there is one and
- * it still works; otherwise prints a short code for the user to enter at
- * microsoft.com/link and waits for them. Progress is printed with `tag`.
+ * it still works; otherwise produces a short code for the user to enter at
+ * microsoft.com/link and waits for them. Progress is printed with `tag`, and
+ * reported to `cb` when that is not NULL.
  *
  * Returns 0 on success, 2 if the account has no plan covering cloud gaming
  * (the chain itself worked), 1 on any other failure. */
+int xc_auth_signin_cb(XcAuth *a, const char *tag, XcProgress cb, void *user);
+
+/* The same, with no callback. */
 int xc_auth_signin(XcAuth *a, const char *tag);
+
+/* Is a sign-in already stored? Lets a screen say "signed in" without doing
+ * any network work. */
+int xc_auth_have_stored(void);
+
+/* Forget the stored sign-in. Returns 1 if a file was removed. */
+int xc_auth_forget(void);
 
 /* The token POST {session}/connect wants: an MSA token for the console-transfer
  * purpose, which is a different thing from the sign-in token and comes from a
@@ -93,4 +126,4 @@ int xc_auth_signin(XcAuth *a, const char *tag);
 int xc_auth_transfer_token(const XcAuth *a, char *out, size_t outsz,
                            const char *tag);
 
-#endif /* XCAUTH_H */
+#endif /* PCC_XBOX_H */

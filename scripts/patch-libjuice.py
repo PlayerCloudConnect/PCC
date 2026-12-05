@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Make libjuice able to open its UDP socket on a PS5.
+
+libjuice asks getaddrinfo for the address to bind to, and this console's
+resolver cannot answer that question in any useful form:
+
+    getaddrinfo("0.0.0.0", "0")   EAI_SERVICE (9) - any service string is
+                                  rejected, which the force-included shim in
+                                  scripts/ps5-getaddrinfo-compat.h works
+                                  around by retrying with a NULL service
+    getaddrinfo("::",      "0")   fails outright, errno 25
+    getaddrinfo(NULL,      "0")   the shim's retry would pass NULL for both
+                                  node and service, which is invalid
+
+So "0.0.0.0" was the only string that got a socket at all - and it gets an
+IPv4 one. That matters because xCloud offers two candidates, one IPv4 and one
+IPv6 on port 9002, and an IPv4-only socket answers EPERM when libjuice tries
+to send to the IPv6 one:
+
+    juice: Send failed, errno=1
+    juice: STUN message send failed
+
+Measured on the console with tools/xcloudprobe/session.cpp: that network has
+working IPv6, a dual-stack socket sends to an IPv4 peer happily, and the
+advertised IPv4 candidate never answered a connectivity check in seven runs.
+
+The lookup was only ever building a wildcard sockaddr, so on Prospero this
+builds it directly and skips the resolver, preferring a dual-stack IPv6 socket
+and falling back to IPv4. libjuice clears IPV6_V6ONLY itself, so one socket
+covers both families.
+
+Idempotent: run it as often as you like. Called by scripts/setup-xcloud.sh.
+"""
+import io
+import os
+import sys
+
+MARKER = "__PROSPERO__ /* PCC: resolver-free bind */"
+
+ANCHOR = """socket_t udp_create_socket(const udp_socket_config_t *config) {
+	// Obtain local Address
+	struct addrinfo *ai_list = NULL;"""
+
+INSERT = """socket_t udp_create_socket(const udp_socket_config_t *config) {
+#ifdef """ + MARKER + """
+	// The PS5's resolver cannot produce a binding address: every service
+	// string is refused with EAI_SERVICE, "::" fails outright, and a NULL
+	// node with a NULL service is not a question getaddrinfo answers. This
+	// lookup only ever built a wildcard sockaddr, so build one here and skip
+	// the resolver entirely.
+	//
+	// IPv6 first, and dual-stack (create_socket_for_addrinfo clears
+	// IPV6_V6ONLY), because xCloud advertises an IPv6 endpoint alongside its
+	// IPv4 one and an IPv4-only socket cannot send to it - sendto returns
+	// EPERM, every connectivity check on that pair dies, and ICE never
+	// connects. See scripts/patch-libjuice.py for the measurements.
+	{
+		struct sockaddr_in6 any6;
+		struct sockaddr_in any4;
+		memset(&any6, 0, sizeof(any6));
+		memset(&any4, 0, sizeof(any4));
+		any6.sin6_family = AF_INET6;
+		any4.sin_family = AF_INET;
+		any4.sin_addr.s_addr = htonl(INADDR_ANY);
+
+		int want6 = 1, want4 = 1;
+		if (config->bind_address) {
+			if (inet_pton(AF_INET6, config->bind_address, &any6.sin6_addr) == 1)
+				want4 = 0;
+			else if (inet_pton(AF_INET, config->bind_address, &any4.sin_addr) == 1)
+				want6 = 0;
+			else
+				JLOG_WARN("Binding address %s is not numeric; binding to any",
+				          config->bind_address);
+		}
+
+		struct addrinfo ai6, ai4;
+		memset(&ai6, 0, sizeof(ai6));
+		memset(&ai4, 0, sizeof(ai4));
+		ai6.ai_family = AF_INET6;
+		ai6.ai_socktype = SOCK_DGRAM;
+		ai6.ai_protocol = IPPROTO_UDP;
+		ai6.ai_addr = (struct sockaddr *)&any6;
+		ai6.ai_addrlen = sizeof(any6);
+		ai4.ai_family = AF_INET;
+		ai4.ai_socktype = SOCK_DGRAM;
+		ai4.ai_protocol = IPPROTO_UDP;
+		ai4.ai_addr = (struct sockaddr *)&any4;
+		ai4.ai_addrlen = sizeof(any4);
+
+		if (want6) {
+			socket_t sock = create_socket_for_addrinfo(config, &ai6);
+			if (sock != INVALID_SOCKET) {
+				JLOG_INFO("UDP socket opened dual-stack (IPv6)");
+				return sock;
+			}
+			JLOG_WARN("Dual-stack UDP socket failed; trying IPv4");
+		}
+		if (want4) {
+			socket_t sock = create_socket_for_addrinfo(config, &ai4);
+			if (sock != INVALID_SOCKET) {
+				JLOG_INFO("UDP socket opened IPv4-only");
+				return sock;
+			}
+		}
+		JLOG_ERROR("UDP socket opening failed");
+		return INVALID_SOCKET;
+	}
+#endif
+	// Obtain local Address
+	struct addrinfo *ai_list = NULL;"""
+
+
+def main():
+    root = os.environ.get("PCC_XCLOUD_ROOT",
+                          os.path.expanduser("~/pcc-xcloud"))
+    path = os.path.join(root, "libdatachannel", "deps", "libjuice", "src",
+                        "udp.c")
+    if not os.path.exists(path):
+        sys.exit("ERROR: %s missing - run the clone step first" % path)
+
+    text = io.open(path, encoding="utf-8").read()
+    if MARKER in text:
+        print("libjuice: PS5 bind patch already applied")
+        return
+    if text.count(ANCHOR) != 1:
+        sys.exit("ERROR: udp_create_socket does not look as expected in %s; "
+                 "libjuice has changed and this patch needs rewriting" % path)
+
+    io.open(path, "w", encoding="utf-8", newline="\n").write(
+        text.replace(ANCHOR, INSERT))
+    print("libjuice: PS5 bind patch applied to %s" % path)
+
+
+if __name__ == "__main__":
+    main()
