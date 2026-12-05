@@ -47,9 +47,28 @@
  *          one it tries LAST. Its decoder config also uses pipelineDepth 1 and
  *          cpuAffinity 0. This run follows that recipe exactly.
  *
+ *   run 12 Those changes did not fix it; it now faults on pipe 1. But the
+ *          module load did move: sceSysmoduleLoadModule lives in
+ *          libSceSysmodule.sprx, which dlopens, and (207) returns 0. dlopen on
+ *          libSceVideodec2 afterwards kills the process, and doing both loads
+ *          kills it sooner - so the entry points were looked for without
+ *          dlopen. They are not in the default scope: dlsym(RTLD_DEFAULT) is
+ *          NULL for all six.
+ *   run 13 sceKernelDlsym, sceKernelGetModuleInfo and sceKernelGetModuleList
+ *          all resolve, and the SDK's nid_encode() builds the NID-form names
+ *          sceKernelDlsym wants - so: enumerate, find the module, resolve.
+ *   run 14 sceKernelGetModuleList works (struct size 0x160, name straight
+ *          after the leading size_t) and reports exactly ONE module in this
+ *          process: 'eboot.bin'. So sceSysmoduleLoadModule(207) reports
+ *          success while loading nothing here, and there is no handle to
+ *          resolve against. That lead is closed.
+ *
  * So the earlier conclusion - that a compute queue needs a graphics context -
- * was an inference from a fault, and the fault had a simpler cause. See
- * docs/hardware-decode.md.
+ * was an inference from a fault, and the fault had a simpler cause. Every
+ * parameter the working decoder uses has now been matched and the queue still
+ * faults, which leaves the structural difference: psbox is a native app with
+ * its own process, and this is a payload in a host process whose whole module
+ * list is eboot.bin. See docs/hardware-decode.md.
  *
  * The probe allocates real console memory and releases it again; it writes
  * nothing to the filesystem.
@@ -61,6 +80,7 @@
 #include <unistd.h>
 
 #include <ps5/kernel.h>
+#include <ps5/nid.h>      /* nid_encode: the loader looks symbols up by NID */
 
 #define VDEC2_OK 0
 
@@ -147,6 +167,15 @@ static int (*ksceLoadStartModule)(const char *, unsigned long, const void *,
  * may be set up in ways the raw kernel loader does not arrange. */
 static int (*ksceSysmoduleLoadModule)(uint16_t id);
 #define SYSMODULE_VIDEODEC2 207
+
+/* The loader's own module lookup. Neither is declared by the SDK, and the
+ * SceKernelModuleInfo layout is not either - so the info buffer is oversized
+ * and zeroed, its leading size field is probed, and the name is read at the
+ * offset it has had since the PS4 (straight after that size_t). */
+static int (*ksceGetModuleList)(int *handles, size_t max, size_t *count);
+static int (*ksceGetModuleInfo)(int handle, void *info);
+static int (*ksceDlsym)(int handle, const char *symbol, void **addr);
+#define MODINFO_NAME_OFFSET 8
 
 /* PS5 form: no search window, unlike the PS4's AllocateDirectMemory. */
 static int (*ksceAllocateMainDirectMemory)(size_t len, size_t alignment,
@@ -340,20 +369,130 @@ int main(void)
         printf("[vdecprobe] loaded by the system; not touching the kernel loader\n");
     }
 
-    void *lib = dlopen("libSceVideodec2.sprx", RTLD_LAZY);
-    if (!lib) {
-        printf("[vdecprobe] RESULT: %s\n", dlerror());
-        restore();
-        return 1;
+    /* Run 12: no dlopen of libSceVideodec2 at all.
+     *
+     * Run 11 showed sceSysmoduleLoadModule(207) returning 0, so the system
+     * loads the decoder for us - and then dlopen on the same module kills the
+     * process. The module is in this process either way, so its exports should
+     * be reachable through the default search scope without opening anything.
+     * That is the whole experiment. */
+    if (sysmodule_ok) {
+        /* Run 12: the exports are NOT in the default search scope after a
+         * sysmodule load, and dlopen on the module kills the process. What run
+         * 12 did establish is that sceKernelGetModuleList,
+         * sceKernelGetModuleInfo and sceKernelDlsym all resolve - so find the
+         * module the system loaded and ask the loader directly.
+         *
+         * sceKernelDlsym refused plain names in run 3 (ESRCH): Sony's exports
+         * are NIDs, and the SDK ships nid_encode() to build one. */
+        ksceGetModuleList = dlsym(RTLD_DEFAULT, "sceKernelGetModuleList");
+        ksceGetModuleInfo = dlsym(RTLD_DEFAULT, "sceKernelGetModuleInfo");
+        ksceDlsym = dlsym(RTLD_DEFAULT, "sceKernelDlsym");
+
+        int vdec_handle = -1;
+        if (ksceGetModuleList && ksceGetModuleInfo) {
+            int handles[256];
+            size_t count = 0;
+            int lrc = ksceGetModuleList(handles, sizeof handles / sizeof handles[0],
+                                        &count);
+            printf("[vdecprobe] GetModuleList -> rc=0x%08x, %zu modules\n",
+                   (unsigned)lrc, count);
+
+            static const size_t TRY_SIZES[] = { 0x160, 0x150, 0x180, 0x200 };
+            /* Print every one of them: a list this short is itself suspect,
+             * and the names say whether the call works at all. */
+            for (size_t i = 0; i < count; i++) {
+                unsigned char info[1024];
+                int got = 0;
+                for (int s = 0; s < (int)(sizeof TRY_SIZES / sizeof TRY_SIZES[0]); s++) {
+                    memset(info, 0, sizeof info);
+                    size_t want = TRY_SIZES[s];
+                    memcpy(info, &want, sizeof want);
+                    if (ksceGetModuleInfo(handles[i], info) != 0) {
+                        continue;
+                    }
+                    const char *name = (const char *)(info + MODINFO_NAME_OFFSET);
+                    printf("[vdecprobe]   module 0x%08x  size 0x%zx  name '%.64s'\n",
+                           (unsigned)handles[i], want, name);
+                    got = 1;
+                    if (strstr(name, "Videodec2") && vdec_handle < 0) {
+                        vdec_handle = handles[i];
+                        printf("[vdecprobe]   ^ this is the decoder\n");
+                    }
+                    break;
+                }
+                if (!got) {
+                    printf("[vdecprobe]   module 0x%08x  GetModuleInfo failed "
+                           "at every size tried\n", (unsigned)handles[i]);
+                }
+            }
+        }
+
+        if (vdec_handle < 0) {
+            printf("[vdecprobe] could not find the module in the list\n");
+        } else {
+            static const struct { const char *name; void **slot; } WANT[] = {
+                { "sceVideodec2QueryComputeMemoryInfo", (void **)&vdQueryComputeMemoryInfo },
+                { "sceVideodec2AllocateComputeQueue",   (void **)&vdAllocateComputeQueue },
+                { "sceVideodec2ReleaseComputeQueue",    (void **)&vdReleaseComputeQueue },
+                { "sceVideodec2QueryDecoderMemoryInfo", (void **)&vdQueryDecoderMemoryInfo },
+                { "sceVideodec2CreateDecoder",          (void **)&vdCreateDecoder },
+                { "sceVideodec2DeleteDecoder",          (void **)&vdDeleteDecoder },
+            };
+            for (int i = 0; i < (int)(sizeof WANT / sizeof WANT[0]); i++) {
+                char nid[12];
+                nid_encode(WANT[i].name, nid);
+                void *addr = NULL;
+                int drc = ksceDlsym ? ksceDlsym(vdec_handle, nid, &addr) : -1;
+                if (drc != 0 || !addr) {
+                    /* Control: does the plain name fare any better here? */
+                    int prc = ksceDlsym ? ksceDlsym(vdec_handle, WANT[i].name, &addr) : -1;
+                    printf("[vdecprobe] %-38s nid %-11s rc=0x%08x | name rc=0x%08x -> %p\n",
+                           WANT[i].name, nid, (unsigned)drc, (unsigned)prc, addr);
+                } else {
+                    printf("[vdecprobe] %-38s nid %-11s -> %p\n",
+                           WANT[i].name, nid, addr);
+                }
+                *WANT[i].slot = addr;
+            }
+        }
+    } else {
+        /* The old route, for comparison if the sysmodule load ever fails. */
+        void *lib = dlopen("libSceVideodec2.sprx", RTLD_LAZY);
+        printf("[vdecprobe] fell back to dlopen -> %s\n", lib ? "OK" : dlerror());
+        if (lib) {
+            vdQueryComputeMemoryInfo = dlsym(lib, "sceVideodec2QueryComputeMemoryInfo");
+            vdAllocateComputeQueue   = dlsym(lib, "sceVideodec2AllocateComputeQueue");
+            vdReleaseComputeQueue    = dlsym(lib, "sceVideodec2ReleaseComputeQueue");
+            vdQueryDecoderMemoryInfo = dlsym(lib, "sceVideodec2QueryDecoderMemoryInfo");
+            vdCreateDecoder          = dlsym(lib, "sceVideodec2CreateDecoder");
+            vdDeleteDecoder          = dlsym(lib, "sceVideodec2DeleteDecoder");
+        }
     }
-    vdQueryComputeMemoryInfo = dlsym(lib, "sceVideodec2QueryComputeMemoryInfo");
-    vdAllocateComputeQueue   = dlsym(lib, "sceVideodec2AllocateComputeQueue");
-    vdReleaseComputeQueue    = dlsym(lib, "sceVideodec2ReleaseComputeQueue");
-    vdQueryDecoderMemoryInfo = dlsym(lib, "sceVideodec2QueryDecoderMemoryInfo");
-    vdCreateDecoder          = dlsym(lib, "sceVideodec2CreateDecoder");
-    vdDeleteDecoder          = dlsym(lib, "sceVideodec2DeleteDecoder");
+
+    printf("[vdecprobe] query_compute %p  alloc_queue %p  query_decoder %p  create %p\n",
+           (void *)vdQueryComputeMemoryInfo, (void *)vdAllocateComputeQueue,
+           (void *)vdQueryDecoderMemoryInfo, (void *)vdCreateDecoder);
+
     if (!vdQueryComputeMemoryInfo || !vdAllocateComputeQueue
         || !vdQueryDecoderMemoryInfo || !vdCreateDecoder) {
+        /* If the plain names are not in scope, the next route is the loader's
+         * own lookup - which wants NIDs, not names (run 3). Report which
+         * module-enumeration calls exist, so that attempt needs no guessing. */
+        printf("[vdecprobe] entry points not in the default scope. Available:\n");
+        static const char *LOOKUP[] = {
+            "sceKernelDlsym",
+            "sceKernelGetModuleInfo",
+            "sceKernelGetModuleInfoByName",
+            "sceKernelGetModuleList",
+            "sceKernelGetModuleInfoForUnwind",
+            "sceSysmoduleIsLoaded",
+            "sceSysmoduleGetModuleHandle",
+        };
+        for (int i = 0; i < (int)(sizeof LOOKUP / sizeof LOOKUP[0]); i++) {
+            printf("[vdecprobe]   %-36s %s\n", LOOKUP[i],
+                   dlsym(RTLD_DEFAULT, LOOKUP[i]) ? "resolved" : "missing");
+        }
         printf("[vdecprobe] RESULT: entry points missing.\n");
         restore();
         return 1;

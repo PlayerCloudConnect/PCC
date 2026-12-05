@@ -101,40 +101,62 @@ What it does differently, and what happened when each was tried here:
 | pipeline depth / DPB / affinity | 2 / 4 / 0x3f | 1 / 2 / 0 | no change |
 | module load | `sceKernelLoadStartModule` on the sprx | `sceSysmoduleLoadModule(207)` | see below |
 
-The module-load difference is the one that moved: `sceSysmoduleLoadModule` is
-absent from this process, but it lives in `libSceSysmodule.sprx`, which
-dlopens, and **`sceSysmoduleLoadModule(207)` then returns 0**. So the system
-will load the decoder for a payload. But after that load, `dlopen` on
-libSceVideodec2 kills the process — and doing both loads (sysmodule, then the
-kernel loader) kills it even earlier than using the kernel loader alone. One
-route or the other, not both, and the sysmodule route leaves no way found yet
-to get the entry-point addresses.
+The module-load difference looked like the one that moved, and then closed.
+`sceSysmoduleLoadModule` is absent from this process but lives in
+`libSceSysmodule.sprx`, which dlopens, and **`sceSysmoduleLoadModule(207)`
+returns 0**. After that load, `dlopen` on libSceVideodec2 kills the process,
+and doing both loads kills it sooner still — so runs 12-14 went looking for the
+entry points without dlopen:
+
+- **Not in the default search scope.** `dlsym(RTLD_DEFAULT, …)` returns NULL
+  for every one of the six entry points after the sysmodule load.
+- **The loader's own lookup is available.** `sceKernelDlsym`,
+  `sceKernelGetModuleInfo` and `sceKernelGetModuleList` all resolve
+  (`GetModuleInfoByName`, `sceSysmoduleIsLoaded` and
+  `sceSysmoduleGetModuleHandle` do not), and the SDK ships `nid_encode()` for
+  the NID-form symbol names `sceKernelDlsym` wants.
+- **But there is nothing to look up in.** `sceKernelGetModuleList` works — its
+  struct size is `0x160` and the name sits straight after that leading
+  `size_t`, both confirmed — and it reports exactly **one** module in this
+  process:
+
+      module 0x00000000  size 0x160  name 'eboot.bin'
+
+So `sceSysmoduleLoadModule(207)` reports success while loading nothing into
+this process. That 0 was meaningless, and the lead is closed: there is no
+handle to resolve against because the module never arrived.
 
 ## What still differs, and it is structural
 
-psbox is a **native application**: an eboot in its own `PPSA99810` folder,
-started by the system loader, built on the PS5_Vulkan toolchain, with a Vulkan
-context and an app's own privileges. This probe is a payload injected into a
-hijacked process. Whatever the compute queue needs, that difference is the
-remaining candidate — not the memory type, the allocator, the alignment or the
-pipe, all of which have now been matched exactly.
+That one-module listing is the clearest statement of the problem. psbox is a
+**native application**: an eboot in its own `PPSA99810` folder, started by the
+system loader, built on the PS5_Vulkan toolchain, with its own process, an
+app's privileges and a Vulkan context. This probe is a payload injected into a
+host process whose entire module list is `eboot.bin`, and which has to bring
+every library in itself with `dlopen` and the kernel loader.
+
+Everything a decode tweak could reach has now been matched exactly: the memory
+type, the allocator and its search range, the alignment, the compute pipe
+order, the pipeline depth, the DPB count and the thread affinity. The compute
+queue still faults. What is left is not a parameter.
 
 ## What is left, in order of appeal
 
-1. **Resolve the entry points after a sysmodule load.** `sceSysmoduleLoadModule(207)`
-   succeeds; what is missing is a way to reach the functions afterwards without
-   the `dlopen` that kills the process. `sceKernelDlsym` on the sysmodule's
-   handle, or reading the loaded module list, are the obvious things to try.
-   Cheapest next step by far, and it is the one difference that has shown any
-   movement.
-2. **Compare against ProsperoLight** (BlackBearReloaded), which is where
-   psbox's layouts came from and which may run as a payload rather than an app.
-   If it does, it answers the structural question outright.
-3. **Build PCC as a native app** rather than a payload, as psbox is. That is a
-   large change to how PCC is built and launched, and it would be a decision
-   about the whole project rather than about decode.
-4. **Keep software decode and lower the target.** 720p60, or 1080p30, or H.264
+1. **Compare against ProsperoLight** (BlackBearReloaded), which is where
+   psbox's struct layouts came from. If it runs as a payload rather than a
+   native app, it settles the structural question outright and is worth more
+   than any further parameter sweep here.
+2. **Build PCC as a native app** rather than a payload, as psbox is: its own
+   process, started by the system loader from a `PPSAxxxxx` folder. That is a
+   change to how the whole project is built and launched, not a decode change,
+   and it would want deciding on its own merits — it also affects the deploy
+   pipeline, the launcher and the store packaging.
+3. **Keep software decode and lower the target.** 720p60, or 1080p30, or H.264
    instead of HEVC. Already available in PCC's Settings and costs nothing.
+
+Runs 1-14 are in `tools/vdecprobe`'s header comment, in order, so the next
+attempt starts from what has already been eliminated rather than from the
+beginning.
 
 Until one of the first two lands, software decode stays the video path and the
 Settings screen is how you trade resolution for frame rate.
