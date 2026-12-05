@@ -111,6 +111,68 @@ INSERT = """socket_t udp_create_socket(const udp_socket_config_t *config) {
 	struct addrinfo *ai_list = NULL;"""
 
 
+
+# ---------------------------------------------------------------------------
+# Second patch: trust the transport, not the resolver, for a candidate's
+# socket type.
+#
+# ice_resolve_candidate asks getaddrinfo for SOCK_DGRAM when the candidate is
+# a UDP one, then copies ai->ai_socktype from the answer. This console's
+# resolver ignores that hint and answers SOCK_STREAM, so every UDP candidate
+# arrives marked as TCP - and conn_poll_send then takes its TCP branch:
+#
+#     Send failed: ret=-1, dst socktype=1 (TCP branch), SOCK_STREAM=1 SOCK_DGRAM=2
+#
+# Not one UDP packet leaves the console, so the server never answers a
+# connectivity check and ICE times out with nothing to show. tcp_ice_write's
+# return code is logged by libjuice as "Send failed, errno=%d", and -1 prints
+# as errno=1, which reads exactly like EPERM from the network stack - that
+# cost nine runs of chasing a kernel refusal that was never happening.
+#
+# The candidate's transport already says what it is, so use that.
+SOCKTYPE_ANCHOR = """		if (ai->ai_family == AF_INET || ai->ai_family == AF_INET6) {
+			candidate->resolved.len = (socklen_t)ai->ai_addrlen;
+			memcpy(&candidate->resolved.addr, ai->ai_addr, ai->ai_addrlen);
+			candidate->resolved.socktype = ai->ai_socktype;
+			break;
+		}"""
+
+SOCKTYPE_FIX = """		if (ai->ai_family == AF_INET || ai->ai_family == AF_INET6) {
+			candidate->resolved.len = (socklen_t)ai->ai_addrlen;
+			memcpy(&candidate->resolved.addr, ai->ai_addr, ai->ai_addrlen);
+#ifdef __PROSPERO__ /* PCC: trust the transport, not the resolver */
+			// This console's getaddrinfo ignores ai_socktype and answers
+			// SOCK_STREAM for everything. A UDP candidate marked SOCK_STREAM
+			// goes down conn_poll_send's TCP branch and no UDP is ever sent,
+			// so ICE cannot connect. The transport is not in doubt.
+			candidate->resolved.socktype =
+			    candidate->transport == ICE_CANDIDATE_TRANSPORT_UDP ? SOCK_DGRAM
+			                                                       : SOCK_STREAM;
+#else
+			candidate->resolved.socktype = ai->ai_socktype;
+#endif
+			break;
+		}"""
+
+
+def patch_ice(root):
+    path = os.path.join(root, "libdatachannel", "deps", "libjuice", "src",
+                        "ice.c")
+    if not os.path.exists(path):
+        sys.exit("ERROR: %s missing" % path)
+    text = io.open(path, encoding="utf-8").read()
+    if "PCC: trust the transport" in text:
+        print("libjuice: socktype patch already applied")
+        return
+    if text.count(SOCKTYPE_ANCHOR) != 1:
+        sys.exit("ERROR: ice_resolve_candidate does not look as expected in "
+                 "%s; libjuice has changed and this patch needs rewriting"
+                 % path)
+    io.open(path, "w", encoding="utf-8", newline="\n").write(
+        text.replace(SOCKTYPE_ANCHOR, SOCKTYPE_FIX))
+    print("libjuice: socktype patch applied to %s" % path)
+
+
 def main():
     root = os.environ.get("PCC_XCLOUD_ROOT",
                           os.path.expanduser("~/pcc-xcloud"))
@@ -122,6 +184,7 @@ def main():
     text = io.open(path, encoding="utf-8").read()
     if MARKER in text:
         print("libjuice: PS5 bind patch already applied")
+        patch_ice(root)
         return
     if text.count(ANCHOR) != 1:
         sys.exit("ERROR: udp_create_socket does not look as expected in %s; "
@@ -130,6 +193,8 @@ def main():
     io.open(path, "w", encoding="utf-8", newline="\n").write(
         text.replace(ANCHOR, INSERT))
     print("libjuice: PS5 bind patch applied to %s" % path)
+
+    patch_ice(root)
 
 
 if __name__ == "__main__":

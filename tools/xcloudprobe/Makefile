@@ -18,6 +18,14 @@ ELF := xcloudprobe.elf
 RTC_ROOT  := $(HOME)/pcc-xcloud
 RTC_SRC   := $(RTC_ROOT)/libdatachannel
 RTC_BUILD := $(RTC_ROOT)/build/libdatachannel
+
+# Every archive the probes link. Listed as prerequisites, not just on the link
+# line: a patched libjuice that is not relinked into the probe produces a run
+# that looks like a measurement and is not one.
+RTC_ARCHIVES := $(RTC_BUILD)/libdatachannel-static.a \
+                $(RTC_BUILD)/deps/usrsctp/usrsctplib/libusrsctp.a \
+                $(RTC_BUILD)/deps/libjuice/libjuice-static.a \
+                $(RTC_BUILD)/deps/libsrtp/libsrtp2.a
 SDK_HB    := $(PS5_PAYLOAD_SDK)/target/user/homebrew
 
 # The sign-in chain lives with PCC now, not here: one implementation, used by
@@ -50,7 +58,7 @@ CURL_LIBS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --static --libs 
 
 all: $(ELF) $(HTTPS_ELF) $(AUTH_ELF) $(SESS_ELF)
 
-$(ELF): main.cpp
+$(ELF): main.cpp $(RTC_ARCHIVES)
 	$(CXX) $(CXXFLAGS) -o $@ $^ -L$(SDK_HB)/lib $(LDLIBS)
 
 # Plain C and no WebRTC: this one only asks whether the console can resolve a
@@ -76,7 +84,7 @@ build/pcc_xbox.o: $(PCC_SRC)/pcc_xbox.c $(PCC_SRC)/pcc_xbox.h
 	mkdir -p build
 	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -c -o $@ $(PCC_SRC)/pcc_xbox.c
 
-$(SESS_ELF): session.cpp build/pcc_xbox.o $(PCC_SRC)/pcc_xbox.h
+$(SESS_ELF): session.cpp build/pcc_xbox.o $(PCC_SRC)/pcc_xbox.h $(RTC_ARCHIVES)
 	$(CXX) $(CXXFLAGS) -I$(PCC_SRC) -o $@ session.cpp build/pcc_xbox.o \
 	    -L$(SDK_HB)/lib -Wl,--start-group $(CURL_LIBS) -ljson-c \
 	    $(RTC_BUILD)/libdatachannel-static.a \

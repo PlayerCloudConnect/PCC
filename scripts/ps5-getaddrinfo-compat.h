@@ -12,7 +12,9 @@
  *
  * So addresses resolve and ports do not: there is no /etc/services here, and
  * the resolver will not parse bare digits either, even when told the service
- * is numeric. libjuice passes its port as a string in all four of its
+ * is numeric. Worse, dropping the service string to get an answer also loses
+ * the ai_socktype hint - see the note in the loop below, which is the bug
+ * that kept xCloud's ICE from ever connecting. libjuice passes its port as a string in all four of its
  * getaddrinfo calls - the binding socket in udp.c and remote candidates in
  * ice.c among them - so ICE cannot gather or connect without this.
  *
@@ -64,6 +66,31 @@ static inline int pcc_getaddrinfo_compat(const char *node, const char *service,
             ((struct sockaddr_in *)(void *)ai->ai_addr)->sin_port = net_port;
         } else if (ai->ai_family == AF_INET6 && ai->ai_addr) {
             ((struct sockaddr_in6 *)(void *)ai->ai_addr)->sin6_port = net_port;
+        }
+        /* Restore the socket type the caller asked for. Dropping the service
+         * string is what gets past EAI_SERVICE, but this resolver then stops
+         * honouring ai_socktype and answers with a SOCK_STREAM entry - and
+         * libjuice copies that into the candidate it builds. A UDP candidate
+         * that says SOCK_STREAM sends down libjuice's TCP path
+         * (conn_poll_send), so not one UDP packet leaves the console, the
+         * server never answers a connectivity check, and ICE times out.
+         *
+         * It cost nine runs, because tcp_ice_write's return code is logged as
+         * "Send failed, errno=%d" - -1 prints as errno=1, which reads exactly
+         * like EPERM from the network stack. Measured with
+         * tools/xcloudprobe/session.cpp:
+         *
+         *     Send failed: ret=-1, dst socktype=1 (TCP branch),
+         *                  SOCK_STREAM=1 SOCK_DGRAM=2
+         *
+         * We asked for a socket type, so the answer has to carry it. */
+        if (hints) {
+            if (hints->ai_socktype) {
+                ai->ai_socktype = hints->ai_socktype;
+            }
+            if (hints->ai_protocol) {
+                ai->ai_protocol = hints->ai_protocol;
+            }
         }
     }
     return 0;

@@ -28,7 +28,8 @@ xCloud is protocol plumbing already extracted from psbox.
 | SDP produced | H.264 recv-only track, DTLS fingerprint, SCTP data-channel section |
 | HTTPS to Microsoft | **works, verified** — needs the shipped CA bundle |
 | Sign-in chain | **works, verified on-console** — all five steps, and the gsToken is authorised |
-| Session protocol | written and building (`tools/xcloudprobe/session.cpp`), **not yet run** |
+| Session protocol | **works** — session, SDP, ICE, DTLS, SRTP keys all negotiated |
+| Data channels | **blocked** — the payload dies as usrsctp starts |
 
 That libdatachannel cross-compiled for the PS5 untouched was the part expected
 to fight, and it did not. Note this is PCC's first C++ dependency; the SDK's
@@ -173,19 +174,113 @@ and comes from a different host: it is a Passport *purpose* scope
 `login.live.com` even for an account that signed in through the v2.0 endpoint.
 Sending it to the v2.0 token endpoint gets it refused.
 
-**Status: built, not yet run** — it needs one sign-in at the console.
+**Status: it gets a connection.** Measured on the console:
+
+```
+session on FALLOUT3 (entitled)   session created
+state ReadyToConnect -> Provisioning -> Provisioned
+offer 2045 bytes  ->  answer, H.264 and Opus agreed
+juice: Changing state to connected -> completed
+DTLS handshake finished
+Deriving SRTP keying material (OpenSSL)
+SRTP profile is: SRTP_AEAD_AES_256_GCM
+Initializing SCTP transport
+SCTP connecting (local port=5000, remote port=5000)
+                                   <- the payload ends here
+```
+
+So the whole protocol works and the connection is real and encrypted. What
+fails now is **usrsctp**, which carries the data channels, and which nothing
+had exercised on this console before. No video yet: the handshake that asks
+for it runs on the `message` data channel.
+
+## The bug that cost nine runs
+
+ICE failed for a long time with one line per run:
+
+```
+juice: Send failed, errno=1
+juice: STUN message send failed
+```
+
+`errno=1` is `EPERM`, so this was read as the console's network stack refusing
+to send. It was not. `conn_poll_send` has two branches, and both end at
+
+```c
+JLOG_WARN("Send failed, errno=%d", -ret);
+```
+
+The TCP branch reaches it with `ret = -1` from `tcp_ice_write`, which prints as
+`errno=1` and is a return code, not an errno. Instrumenting that line settled
+it in one run:
+
+```
+Send failed: ret=-1, dst socktype=1 (TCP branch), SOCK_STREAM=1 SOCK_DGRAM=2
+```
+
+Every remote candidate was marked `SOCK_STREAM`, so libjuice sent every
+connectivity check down its TCP path and **not one UDP packet ever left the
+console**. The server was never asked anything, so it never answered.
+
+Why: `ice_resolve_candidate` asks `getaddrinfo` for `SOCK_DGRAM` and then
+copies `ai->ai_socktype` from the answer. This console's resolver ignores that
+hint and answers `SOCK_STREAM`. The second hunk of `scripts/patch-libjuice.py`
+takes the socket type from the candidate's own transport instead, which is not
+in doubt - a candidate parsed from `a=candidate:... UDP ...` is a UDP one.
+
+Worth keeping in mind for the next console-side mystery: **a logged "errno"
+may not be one**, and the resolver here is unreliable in ways that go beyond
+failing outright. It answered, and answered wrongly.
+
+### Two process mistakes, for the record
+
+Three runs were wasted and two conclusions published that were never measured,
+because a rebuilt library did not reach the binary:
+
+  - `tools/xcloudprobe/Makefile` listed only the sources as prerequisites, so
+    `make` reported nothing to do after libjuice was patched and the probe kept
+    linking the previous archive. The archives are prerequisites now.
+  - CMake answered `Built target juice-static` without compiling anything, and
+    that was taken as a rebuild. Verifying the archive's timestamp against the
+    patch, and the binary's against the archive, is the habit; the probe has
+    `--target juice-static` forced with a `touch` when in doubt.
+
+The `getnameinfo` shim was reported as "changed nothing" on that basis. It
+was wrong: with the shim genuinely linked, local candidates went from one to
+two.
 
 ## Next
 
-1. **Run the session probe** and read what it says.
+1. **usrsctp on this console.** The payload ends as SCTP starts, which is the
+   one component nothing has exercised here. Whether it is a missing libc
+   call, a thread, or something in usrsctp's own timers is unknown.
 2. **The H.264 jitter buffer**: libdatachannel's depacketizer hands over frames
    with holes, so psbox wrote its own and PCC needs the same.
 3. **The 38-byte input reports** for the controller.
-4. **A device-code screen** and a title list in the UI.
+4. **A title list in the UI.** The sign-in screen is done (PCC 1.6.0).
 
-One thing left out of the probe on purpose: psbox decodes **Teredo** candidates
-(IPv6-wrapped IPv4) and synthesises extra host candidates from them. If ICE
-fails to connect, that is the first place to look.
+Two things ruled out along the way, so nobody looks at them again: **Teredo**
+decoding (this region's candidates are real Azure IPv6, `2603:1030::`, with
+nothing encoded inside) and the **socket options** libjuice sets - DF, 1 MiB
+buffers, non-blocking, explicit bind - every one of which sends fine here.
+
+## What is exposed on the LAN
+
+websrv serves `/data/homebrew` read-only over HTTP on port 8080 with no
+authentication, so every credential file PCC keeps is readable by anything on
+the network:
+
+```
+GET /fs/data/homebrew/PCC/xbox.dat   ->  200, 393 bytes
+```
+
+That is the Xbox refresh token, good for ninety days. `steam.dat` and the PSN
+Account ID in `settings.cfg` are the same. The `0600` mode on the file buys
+nothing, because websrv is the reader.
+
+**Open, and the user's call**: encrypt at rest with a key tied to the console,
+move the credential files somewhere websrv does not scan, or accept it as a
+LAN-only risk.
 
 ## What comes after the transport
 
