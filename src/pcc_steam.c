@@ -459,10 +459,23 @@ static void steam_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
 static void sess_configuring(IHS_Session *session, IHS_SessionConfig *config, void *context)
 {
     (void)session;
-    SteamCtx *c = context;
+    (void)context;
     config->enableAudio = true;
-    /* HEVC costs less bandwidth but more CPU, and decode here is software. */
-    config->enableHevc = c->set->codec ? true : false;
+    /* H264, always, whatever the codec setting says.
+     *
+     * That setting governs Remote Play, where HEVC is measured and good: it
+     * halves the bitrate for the same picture and the decoder keeps 60 fps
+     * with slice threading. Steam is not the same negotiation. Asking a host
+     * for HEVC it will not encode gets a session that connects and then never
+     * starts a video stream - which is exactly the symptom: "connected, then
+     * dropped with no picture", with no codec in the note because video_start
+     * was never called.
+     *
+     * H264 is also the safer of the two here on principle, because this
+     * console decodes in software. If Steam HEVC is worth having later it
+     * wants a setting of its own and a fallback, not a flag borrowed from
+     * another backend. */
+    config->enableHevc = false;
 }
 
 static void sess_connected(IHS_Session *session, void *context)
@@ -510,6 +523,7 @@ static int video_start(IHS_Session *session, const IHS_StreamVideoConfig *config
         return -1;
     }
     c->dec_ready = 1;
+    c->owner->video_started = 1;
     return 0;
 }
 
@@ -553,6 +567,9 @@ static int audio_start(IHS_Session *session, const IHS_StreamAudioConfig *config
 {
     (void)session;
     SteamCtx *c = context;
+    /* Recorded whatever happens next: that the host started an audio stream at
+     * all is worth knowing separately from whether we could play it. */
+    c->owner->audio_started = 1;
 
     /* A codec we cannot play is not worth losing the picture over: say so and
       * run the stream silently. audio_submit drops frames while opus is NULL. */
@@ -793,9 +810,24 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
         return -1;
     }
     if (presented == 0) {
-        snprintf(status, status_sz,
-                 "Connected, then dropped with no picture%s%s",
-                 st->media_note[0] ? " - " : "", st->media_note);
+        /* Three different faults wear the same face, and telling them apart
+         * is the difference between looking at the network, the host's
+         * encoder, and our decoder. */
+        if (!st->video_started) {
+            snprintf(status, status_sz,
+                     "Connected, but the PC never started a video stream - "
+                     "check Steam is not busy or asleep, and that Remote Play "
+                     "is still enabled on it");
+        } else if (ctx.submitted == 0) {
+            snprintf(status, status_sz,
+                     "Connected and the stream started (%s), but no frames "
+                     "arrived", st->media_note);
+        } else {
+            snprintf(status, status_sz,
+                     "%s: %ld frame%s arrived but none decoded - the "
+                     "decoder rejected them", st->media_note,
+                     (long)ctx.submitted, ctx.submitted == 1 ? "" : "s");
+        }
         return -1;
     }
     snprintf(status, status_sz, "Stream ended - %ld frames in %02u:%02u",

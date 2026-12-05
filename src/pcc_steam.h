@@ -82,6 +82,8 @@ typedef struct pcc_steam {
     char log_lines[PCC_STEAM_LOG_LINES][150];
     int  log_count;
     char media_note[120];      /* what video/audio were actually negotiated */
+    int  video_started;        /* the host called video_start */
+    int  audio_started;        /* the host called audio_start */
 } PccSteam;
 
 /* Forget the kept log lines, before an attempt that will refill them. */

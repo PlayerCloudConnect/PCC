@@ -41,7 +41,7 @@
 #include "pcc_ui.h"
 #include "pcc_xbox.h"
 
-#define PCC_VERSION "1.7.1"
+#define PCC_VERSION "1.7.2"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
