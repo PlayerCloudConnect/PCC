@@ -12,8 +12,9 @@ ceiling applies the same way it does to those, and no more.
 
 ## Status
 
-**The transport builds, links and runs on the console. ICE gathering fails on
-one call, and that is the only thing standing in the way.**
+**The transport works.** libdatachannel builds, links, runs on the console and
+gathers a real ICE candidate. Nothing beyond it is research — the rest of
+xCloud is protocol plumbing already extracted from psbox.
 
 | | |
 |---|---|
@@ -23,7 +24,8 @@ one call, and that is the only thing standing in the way.**
 | `libsrtp2.a` | builds, 170 KB — media/SRTP |
 | `tools/xcloudprobe` | links at 11 MB and runs on the console |
 | On-console | C++ runtime fine, PeerConnection created, four data channels created, H.264 recv-only track added, signalling state advanced |
-| ICE gathering | **fails**: `juice: getaddrinfo for binding address failed, errno=2` |
+| ICE gathering | **works** — one host candidate, gathering complete |
+| SDP produced | H.264 recv-only track, DTLS fingerprint, SCTP data-channel section |
 
 That libdatachannel cross-compiled for the PS5 untouched was the part expected
 to fight, and it did not. Note this is PCC's first C++ dependency; the SDK's
@@ -48,20 +50,29 @@ has the same problem. Remote Play and Steam never hit it because both work from
 numeric addresses found by LAN discovery, but the xCloud auth chain talks to
 named Microsoft hosts, so it will need an answer regardless of ICE.
 
+Measured on the console, after the shim:
+
+```
+a=candidate:1 1 UDP 2114977791 192.168.1.50 51966 typ host
+a=end-of-candidates
+RESULT: 1 candidate(s), gathering complete
+```
+
 ## Next
 
-1. **A numeric bind address.** `rtc::Configuration::bindAddress = "0.0.0.0"`,
-   so libjuice has nothing to resolve. Already added to the probe but not yet
-   run — WSL wedged before the run. If the resolver is the only thing missing,
-   this may be the whole fix for ICE.
-2. **Find out what `getaddrinfo` accepts here.** The probe now tries six forms
-   (passive, numeric, with and without a service, NULL node) and prints each
-   result. That says whether the resolver is entirely absent or merely refuses
-   some forms.
-3. **If it is genuinely absent**, the auth chain needs its own name resolution:
-   either libcurl's (which PCC already links, and which may use its own
-   resolver) or the console's `libSceNetCtl`/`sceNetResolver*` API bound by
-   hand, as PCC does for other undeclared Sce calls.
+1. **Write the auth chain**: device code, XBL user token, XSTS, GSSV login.
+   HTTP and JSON, both already linked. Worth checking early whether libcurl
+   resolves names here — it may use its own resolver and be unaffected by the
+   `getaddrinfo` limitation, but if not, that chain needs the console's
+   `sceNetResolver*` API bound by hand.
+2. **The session dance**: `/v5/sessions/cloud/play`, poll state, connect, then
+   the SDP and ICE exchange over HTTPS, keepalive every 30 s.
+3. **The JSON handshake** on the `message` channel, then the H.264 jitter
+   buffer, then the 38-byte input reports.
+4. **A device-code screen** and a title list in the UI.
+
+The one unknown left is the XSTS relying party string for xCloud, in psbox's
+`auth_manager.cpp`.
 
 ## What comes after the transport
 

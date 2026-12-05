@@ -35,7 +35,21 @@ source "$PS5_PAYLOAD_SDK/toolchain/prospero.sh"
 
 [ -d "$SRC" ] || { echo "ERROR: $SRC missing - run scripts/setup-xcloud.sh"; exit 1; }
 
-FORCE_INC="-include sys/socket.h -include netinet/in.h -include arpa/inet.h -include netdb.h -include unistd.h"
+# The same force-included socket headers as the chiaki and ihslib builds, plus
+# a getaddrinfo shim. This console's resolver rejects any service string with
+# EAI_SERVICE, and libjuice passes its port as a string in all four of its
+# getaddrinfo calls - the binding socket and remote candidates among them - so
+# ICE cannot gather or connect without it. Replacing the name here fixes every
+# call site in libjuice, usrsctp and libdatachannel without forking any of
+# them; see the header for the measurements.
+# Staged out of the repo first: the checkout path contains a space ("Keep
+# Gaming") and a -include flag carrying one does not survive the compiler
+# command lines CMake generates. Same reason the deploy script stages its
+# payload to /tmp.
+COMPAT_SRC="$(cd "$(dirname "$0")" && pwd)/ps5-getaddrinfo-compat.h"
+COMPAT_H="$ROOT/ps5-getaddrinfo-compat.h"
+cp "$COMPAT_SRC" "$COMPAT_H"
+FORCE_INC="-include sys/socket.h -include netinet/in.h -include arpa/inet.h -include netdb.h -include unistd.h -include $COMPAT_H"
 
 echo "=== configure libdatachannel ==="
 rm -rf "$BUILD"
