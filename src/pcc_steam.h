@@ -7,8 +7,9 @@
  *
  *   discover    UDP broadcast; a PC running Steam with Remote Play enabled
  *               answers with its name, address and whether it is in a game
- *   authorize   pair with a 4-digit PIN that Steam shows on the PC. The host
- *               then remembers this device, so it is needed once
+ *   authorize   pair with a 4-digit PIN that PCC shows and the user types
+ *               into Steam on the PC - the code travels device -> PC, not the
+ *               other way. Once per PC: the host then remembers it
  *   request     ask the host to start streaming; it answers with an address
  *               and a session key, and optionally its own streaming PIN
  *
@@ -81,7 +82,16 @@ void pcc_steam_fini(PccSteam *st);
 /* Broadcast for `wait_ms` and collect whatever answers. */
 int  pcc_steam_discover(PccSteam *st, int wait_ms, char *status, int status_sz);
 
-/* Pair with host `at` using the PIN Steam shows on the PC. Blocks. */
+/* A fresh 4-digit pairing PIN. PCC supplies this rather than reading it off
+ * the PC: the pairing code travels device -> PC, which is why
+ * IHS_ClientAuthorizationRequest takes it and feeds it into the key exchange
+ * as the shared secret. The user types it into Steam on the PC, under
+ * Settings > Remote Play > Pair Steam Link. (Steam's OTHER code, the security
+ * or connect code, goes the other way and is handled by pcc_steam_request.) */
+void pcc_steam_make_pin(char *out, int outsz);
+
+/* Pair with host `at`, using a PIN from pcc_steam_make_pin() that the user is
+ * entering on the PC meanwhile. Blocks. */
 int  pcc_steam_authorize(PccSteam *st, int at, const char *pin, int wait_ms,
                          char *status, int status_sz);
 

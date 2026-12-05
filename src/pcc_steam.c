@@ -258,6 +258,20 @@ int pcc_steam_discover(PccSteam *st, int wait_ms, char *status, int status_sz)
     return 0;
 }
 
+void pcc_steam_make_pin(char *out, int outsz)
+{
+    uint8_t b[4];
+    if (sceRandomGetRandomNumber(b, sizeof b) != 0) {
+        uint64_t s = (uint64_t)time(NULL) ^ SDL_GetPerformanceCounter();
+        for (int i = 0; i < 4; i++) {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            b[i] = (uint8_t)(s >> 33);
+        }
+    }
+    snprintf(out, outsz, "%u%u%u%u", (unsigned)(b[0] % 10u), (unsigned)(b[1] % 10u),
+             (unsigned)(b[2] % 10u), (unsigned)(b[3] % 10u));
+}
+
 int pcc_steam_authorize(PccSteam *st, int at, const char *pin, int wait_ms,
                         char *status, int status_sz)
 {

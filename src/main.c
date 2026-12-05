@@ -38,7 +38,7 @@
 #include "pcc_steam.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.4.1"
+#define PCC_VERSION "1.4.2"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -144,9 +144,13 @@ static const char *HELP_TEXT[] = {
     "Treat it like a password: it can act as your account until it expires.",
     "",
     "Steam Remote Play (built, not yet proven).  No token. On the PC: Steam >",
-    "Settings > Remote Play > Enable Remote Play. Then Steam > R1 to find the PC,",
-    "Square to pair with the PIN Steam shows, Cross to play. Some hosts ask for a",
-    "second PIN when streaming starts; PCC will prompt if so.",
+    "Settings > Remote Play > Enable Remote Play. In PCC: Steam > R1 finds the PC,",
+    "Square starts pairing and shows a 4-digit PIN - type THAT into Steam on the",
+    "PC under Settings > Remote Play > Pair Steam Link. Then Cross to play.",
+    "",
+    "Steam has a second, different code: the security or connect code, which you",
+    "set on the PC and the client gives on every connect. If a host asks for it,",
+    "PCC prompts for it when streaming starts.",
     "",
     "Xbox Cloud Gaming (not implemented).  Would need a Microsoft account sign-in",
     "and a Game Pass Ultimate plan.",
@@ -857,18 +861,20 @@ int main(void)
                 } else if (b == BTN_DPDOWN && sv.st.count > 0) {
                     sv.sel = (sv.sel + 1) % sv.st.count;
                 } else if (b == BTN_SQUARE && sv.st.count > 0) {
-                    /* Pairing: Steam shows the PIN on the PC. */
+                    /* The pairing code travels device -> PC, so PCC shows one
+                     * and the user types it into Steam. Nothing to enter on
+                     * the console. */
                     char pin[16] = { 0 };
-                    if (pcc_ui_entry(win, fItem, titleTx,
-                                     "PIN shown by Steam on the PC",
-                                     PCC_CHARSET_DIGITS, 8, pin, sizeof pin)
-                        && pin[0]) {
-                        pcc_ui_busy(win, titleTx, fItem, "Pairing with Steam...");
-                        pcc_steam_authorize(&sv.st, sv.sel, pin, 30000,
-                                            stm, sizeof stm);
-                    } else {
-                        snprintf(stm, sizeof stm, "Pairing cancelled");
-                    }
+                    pcc_steam_make_pin(pin, sizeof pin);
+                    char prompt[200];
+                    snprintf(prompt, sizeof prompt,
+                             "Enter PIN %s on the PC:  Steam > Settings > "
+                             "Remote Play > Pair Steam Link", pin);
+                    pcc_ui_busy(win, titleTx, fItem, prompt);
+                    pcc_notify(prompt);
+                    /* Long enough to walk to the PC and type it. */
+                    pcc_steam_authorize(&sv.st, sv.sel, pin, 90000,
+                                        stm, sizeof stm);
                     if (sv.result) {
                         SDL_FreeSurface(sv.result);
                     }
@@ -1176,8 +1182,9 @@ int main(void)
             }
             if (fSmall) {
                 SDL_Surface *note = pcc_ui_render(fSmall,
-                    "Pair once: Steam on the PC shows a PIN. Streaming opens Big Picture."
-                    "  Decode is software, so 720p is the safer setting.");
+                    "Pair once per PC: Square shows a PIN to type into Steam > Settings > "
+                    "Remote Play > Pair Steam Link.  Streaming opens Big Picture, and decode "
+                    "is software, so 720p is the safer setting.");
                 if (note) {
                     pcc_ui_blit(s, note, x - 180, SCR_H - 190);
                     SDL_FreeSurface(note);

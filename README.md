@@ -66,7 +66,7 @@ Three problems this solves, and why streaming is the right shape for each:
 
 Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
 consoles on the LAN, pairs with them, and streams live video + audio with full
-controller feedback. Current version: **1.4.1**.
+controller feedback. Current version: **1.4.2**.
 
 | Done | |
 |---|---|
@@ -237,11 +237,13 @@ On the PC: Steam → Settings → Remote Play → Enable Remote Play. Then in PC
 | | |
 |---|---|
 | **R1** | find PCs running Steam |
-| **Square** | pair, using the PIN Steam shows on the PC. Once per PC |
+| **Square** | pair. PCC shows a 4-digit PIN; type it into Steam on the PC under Settings > Remote Play > **Pair Steam Link**. Once per PC |
 | **Cross** | stream it. Opens Big Picture, which is the interface a pad can drive |
 
-Some hosts ask for a second, separate PIN when streaming starts; PCC prompts if
-so. The device identity a paired host remembers lives in `steam.dat` — delete
+Note the direction: the *pairing* code travels device to PC, which is why PCC
+supplies it. Steam's other code - the security or connect code - goes the other
+way, is set on the PC, and is given by the client on every connect; PCC prompts
+for that one if a host asks when streaming starts. The device identity a paired host remembers lives in `steam.dat` — delete
 it and every PC needs pairing again.
 
 **Status: discovery is proven on the console. Pairing and streaming are built
