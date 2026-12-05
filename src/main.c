@@ -36,11 +36,12 @@
 #include "pcc_caps.h"
 #include "pcc_cloud.h"
 #include "pcc_qr.h"
+#include "pcc_store.h"
 #include "pcc_steam.h"
 #include "pcc_ui.h"
 #include "pcc_xbox.h"
 
-#define PCC_VERSION "1.6.0"
+#define PCC_VERSION "1.7.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -85,6 +86,7 @@ static void pcc_notify(const char *msg)
 #define VIEW_HELP     6
 #define VIEW_STEAM    7
 #define VIEW_XBOX     8
+#define VIEW_GAMES    9
 
 static const char *MENU[] = {
     "Remote Play",
@@ -353,6 +355,16 @@ static void cloud_progress(const char *message, void *user)
     pcc_notify(message);
 }
 
+/* The game grid: five across, two rows on screen at a time. A tile is
+ * 220x330, which is the 2:3 the store's posters come in. */
+#define GRID_COLS 5
+#define GRID_ROWS 2
+#define GRID_GAP  30
+#define GRID_X    ((PCC_SCR_W - (GRID_COLS * PCC_STORE_TILE_W \
+                                 + (GRID_COLS - 1) * GRID_GAP)) / 2)
+#define GRID_Y    190
+#define GRID_PER_PAGE (GRID_COLS * GRID_ROWS)
+
 /* ---- Xbox sign-in ------------------------------------------------------
  *
  * The chain in pcc_xbox.c blocks: it asks Microsoft for a code and then polls
@@ -376,6 +388,14 @@ typedef struct XboxView {
     char  url[256];
     char  detail[256];
     XcAuth auth;
+
+    /* The catalogue, fetched on the same thread once the sign-in lands, so
+     * the landing page is ready the moment it is wanted. */
+    PccStore store;
+    int   store_ready;
+    char  store_status[160];
+    int   sel;            /* which tile has focus */
+    int   top_row;        /* first row drawn */
 } XboxView;
 
 static void xbox_progress(void *user, XcStage stage, const char *code,
@@ -411,14 +431,39 @@ static int SDLCALL xbox_thread(void *user)
     SDL_LockMutex(xv->mu);
     xv->auth = a;
     xv->result = rc;
-    xv->busy = 0;
     xv->stored = xc_auth_have_stored();
     if (rc == 0) {
         xv->stage = (int)XC_STAGE_DONE;
         snprintf(xv->detail, sizeof xv->detail,
-                 "Signed in. Streaming region %s, market %s.",
-                 a.region[0] ? a.region : "?", a.market[0] ? a.market : "?");
+                 "Signed in. Fetching your games...");
     }
+    SDL_UnlockMutex(xv->mu);
+
+    /* Still on this thread, and still "busy", because the catalogue is the
+     * other half of signing in: thousands of titles over twenty pages, then
+     * names and artwork for the first screenful. Blocking, so it cannot go
+     * anywhere near the frame loop. */
+    if (rc == 0) {
+        char status[160] = { 0 };
+        int ok = pcc_store_fetch(&xv->auth, &xv->store, GRID_PER_PAGE * 3,
+                                 status, sizeof status);
+        SDL_LockMutex(xv->mu);
+        snprintf(xv->store_status, sizeof xv->store_status, "%s", status);
+        if (ok == 0) {
+            xv->store_ready = 1;
+            snprintf(xv->detail, sizeof xv->detail,
+                     "Signed in. Region %s, market %s.",
+                     xv->auth.region[0] ? xv->auth.region : "?",
+                     xv->auth.market[0] ? xv->auth.market : "?");
+        }
+        SDL_UnlockMutex(xv->mu);
+        if (ok == 0) {
+            pcc_store_art_start(&xv->store);
+        }
+    }
+
+    SDL_LockMutex(xv->mu);
+    xv->busy = 0;
     SDL_UnlockMutex(xv->mu);
     return rc;
 }
@@ -437,6 +482,9 @@ static void xbox_start(XboxView *xv)
     xv->busy = 1;
     xv->result = -1;
     xv->stage = (int)XC_STAGE_START;
+    xv->store_ready = 0;
+    xv->sel = 0;
+    xv->top_row = 0;
     xv->code[0] = '\0';
     xv->qr_url[0] = '\0';
     xv->url[0] = '\0';
@@ -683,6 +731,7 @@ int main(void)
     xv.result = -1;
     xv.mu = SDL_CreateMutex();
     xv.stored = xc_auth_have_stored();
+    pcc_store_init(&xv.store);
     int setSel = 0;
     int settings_dirty = 0;
 
@@ -1078,10 +1127,72 @@ int main(void)
                         SDL_UnlockMutex(xv.mu);
                     }
                     s = SDL_GetWindowSurface(win);
+                } else if (b == BTN_TRIANGLE && xv.store_ready) {
+                    view = VIEW_GAMES;
                 } else if (b == BTN_CIRCLE) {
                     /* Leaving does not cancel it: the poll keeps running and
                      * the screen picks up where it got to on the way back. */
                     view = VIEW_MENU;
+                }
+                continue;
+            }
+
+            /* ---- the game grid ---- */
+            if (view == VIEW_GAMES) {
+                int n = xv.store.count;
+                if (n > 0) {
+                    int rows = (n + GRID_COLS - 1) / GRID_COLS;
+                    if (b == BTN_DPLEFT && xv.sel > 0) {
+                        xv.sel--;
+                    } else if (b == BTN_DPRIGHT && xv.sel < n - 1) {
+                        xv.sel++;
+                    } else if (b == BTN_DPUP && xv.sel >= GRID_COLS) {
+                        xv.sel -= GRID_COLS;
+                    } else if (b == BTN_DPDOWN
+                               && xv.sel + GRID_COLS < n) {
+                        xv.sel += GRID_COLS;
+                    } else if (b == BTN_R1) {
+                        xv.sel += GRID_PER_PAGE;
+                        if (xv.sel > n - 1) {
+                            xv.sel = n - 1;
+                        }
+                    } else if (b == BTN_L1) {
+                        xv.sel -= GRID_PER_PAGE;
+                        if (xv.sel < 0) {
+                            xv.sel = 0;
+                        }
+                    } else if (b == BTN_CROSS) {
+                        /* Honest about where this stands: the session, the
+                         * SDP exchange, ICE and DTLS all work, and then
+                         * libdatachannel faults inside usrsctp's upcall
+                         * before a data channel opens. Launching from here
+                         * would take PCC down with it. */
+                        SDL_LockMutex(xv.mu);
+                        snprintf(xv.detail, sizeof xv.detail,
+                                 "%s - streaming is not working yet.",
+                                 xv.store.t[xv.sel].name[0]
+                                     ? xv.store.t[xv.sel].name
+                                     : xv.store.t[xv.sel].title_id);
+                        SDL_UnlockMutex(xv.mu);
+                    }
+
+                    /* Keep the focused tile on screen, and fetch names for
+                     * wherever we have arrived. */
+                    int sel_row = xv.sel / GRID_COLS;
+                    if (sel_row < xv.top_row) {
+                        xv.top_row = sel_row;
+                    } else if (sel_row >= xv.top_row + GRID_ROWS) {
+                        xv.top_row = sel_row - GRID_ROWS + 1;
+                    }
+                    if (xv.top_row > rows - GRID_ROWS) {
+                        xv.top_row = rows - GRID_ROWS;
+                    }
+                    if (xv.top_row < 0) {
+                        xv.top_row = 0;
+                    }
+                }
+                if (b == BTN_CIRCLE) {
+                    view = VIEW_XBOX;
                 }
                 continue;
             }
@@ -1400,6 +1511,11 @@ int main(void)
                          "   Circle: back");
             } else if (busy) {
                 snprintf(hdr, sizeof hdr, "Signing in...   Circle: back");
+            } else if (xv.store_ready) {
+                snprintf(hdr, sizeof hdr,
+                         "Signed in - %s.   Triangle: browse games"
+                         "   Square: forget   Circle: back",
+                         xv.store_status);
             } else if (stored) {
                 snprintf(hdr, sizeof hdr,
                          "This console is signed in to Xbox."
@@ -1472,6 +1588,110 @@ int main(void)
                     SDL_FreeSurface(n);
                 }
             }
+        } else if (view == VIEW_GAMES) {
+            int n = xv.store.count;
+            int rows = n > 0 ? (n + GRID_COLS - 1) / GRID_COLS : 0;
+
+            char hdr[240];
+            snprintf(hdr, sizeof hdr,
+                     "%d game%s, %d playable   row %d/%d   "
+                     "D-pad: move   L1/R1: page   Circle: back",
+                     n, n == 1 ? "" : "s", xv.store.playable_count,
+                     rows ? xv.top_row + 1 : 0, rows);
+            SDL_Surface *h = pcc_ui_render(fSmall, hdr);
+            if (h) {
+                pcc_ui_blit(s, h, GRID_X, GRID_Y - 46);
+                SDL_FreeSurface(h);
+            }
+
+            for (int cell = 0; cell < GRID_PER_PAGE; cell++) {
+                int idx = (xv.top_row * GRID_COLS) + cell;
+                if (idx >= n) {
+                    break;
+                }
+                int col = cell % GRID_COLS;
+                int row = cell / GRID_COLS;
+                int tx = GRID_X + col * (PCC_STORE_TILE_W + GRID_GAP);
+                int ty = GRID_Y + row * (PCC_STORE_TILE_H + 80);
+
+                /* Ask for this tile's artwork, and say where focus is so the
+                 * worker keeps what is on screen and evicts what is not. */
+                pcc_store_want_art(&xv.store, idx, xv.sel);
+
+                SDL_Rect tile = { tx, ty, PCC_STORE_TILE_W, PCC_STORE_TILE_H };
+                SDL_Surface *art = pcc_store_art(&xv.store, idx);
+                if (art) {
+                    SDL_Rect at = tile;
+                    SDL_BlitSurface(art, NULL, s, &at);
+                } else {
+                    /* A plate while it loads, so the grid does not jump. */
+                    SDL_FillRect(s, &tile, rowOff);
+                }
+
+                /* Focus: a white frame and the accent bar, as the menu does. */
+                if (idx == xv.sel) {
+                    SDL_Rect tb = { tx, ty, PCC_STORE_TILE_W, 5 };
+                    SDL_Rect bb = { tx, ty + PCC_STORE_TILE_H - 5,
+                                    PCC_STORE_TILE_W, 5 };
+                    SDL_Rect lb = { tx, ty, 5, PCC_STORE_TILE_H };
+                    SDL_Rect rb = { tx + PCC_STORE_TILE_W - 5, ty, 5,
+                                    PCC_STORE_TILE_H };
+                    SDL_FillRect(s, &tb, white);
+                    SDL_FillRect(s, &bb, white);
+                    SDL_FillRect(s, &lb, white);
+                    SDL_FillRect(s, &rb, white);
+                }
+
+                /* A bar along the bottom marks what this account can play.
+                 * Everything else is browsable but not startable, which is
+                 * what the catalogue is: all of xCloud, not a library. */
+                if (xv.store.t[idx].playable) {
+                    SDL_Rect mark = { tx, ty + PCC_STORE_TILE_H - 14,
+                                      PCC_STORE_TILE_W, 14 };
+                    SDL_FillRect(s, &mark, accent);
+                }
+
+                if (fSmall) {
+                    /* The name under the tile, cut to fit rather than
+                     * overflowing into its neighbour. */
+                    char label[40];
+                    const char *name = xv.store.t[idx].name[0]
+                                           ? xv.store.t[idx].name
+                                           : "...";
+                    snprintf(label, sizeof label, "%.34s", name);
+                    SDL_Surface *l = pcc_ui_render(fSmall, label);
+                    if (l) {
+                        pcc_ui_blit(s, l, tx, ty + PCC_STORE_TILE_H + 8);
+                        SDL_FreeSurface(l);
+                    }
+                }
+            }
+
+            /* The focused game's full name, and whatever the last action
+             * said, along the bottom. */
+            if (n > 0 && xv.sel < n) {
+                SDL_Surface *big = pcc_ui_render(fItem,
+                                                 xv.store.t[xv.sel].name[0]
+                                                     ? xv.store.t[xv.sel].name
+                                                     : xv.store.t[xv.sel].title_id);
+                if (big) {
+                    pcc_ui_blit(s, big, GRID_X, SCR_H - 112);
+                    SDL_FreeSurface(big);
+                }
+            }
+            if (fSmall) {
+                SDL_LockMutex(xv.mu);
+                char note[256];
+                snprintf(note, sizeof note, "%s", xv.detail);
+                SDL_UnlockMutex(xv.mu);
+                if (note[0]) {
+                    SDL_Surface *nn = pcc_ui_render(fSmall, note);
+                    if (nn) {
+                        pcc_ui_blit(s, nn, GRID_X, SCR_H - 60);
+                        SDL_FreeSurface(nn);
+                    }
+                }
+            }
         } else if (view == VIEW_HELP) {
             /* Tighter leading than the other text screens: this one is long,
              * and splitting it over two pages would bury the thing people came
@@ -1518,10 +1738,14 @@ int main(void)
             SDL_DetachThread(xv.th);
         } else {
             SDL_WaitThread(xv.th, NULL);
+            pcc_store_fini(&xv.store);
             SDL_DestroyMutex(xv.mu);
         }
-    } else if (xv.mu) {
-        SDL_DestroyMutex(xv.mu);
+    } else {
+        pcc_store_fini(&xv.store);
+        if (xv.mu) {
+            SDL_DestroyMutex(xv.mu);
+        }
     }
     if (fItem) TTF_CloseFont(fItem);
     if (fSmall) TTF_CloseFont(fSmall);

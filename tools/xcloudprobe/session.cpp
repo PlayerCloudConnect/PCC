@@ -30,7 +30,9 @@
  */
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdarg>
+#include <exception>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -880,9 +882,21 @@ static std::vector<Ice> poll_candidates(const Session &s)
     return out;
 }
 
-/* Polls {session}/state until it reads `want`, or gives up. Prints each
- * change, so the queue is visible rather than a silent wait. */
-static bool wait_for_state(const Session &s, const char *want, int seconds)
+/* Polls {session}/state until it reads `want` or `or_else` (which may be
+ * NULL), and reports which in `reached`. Prints each change, so the queue is
+ * visible rather than a silent wait.
+ *
+ * Two states are terminal and end the wait at once rather than being sat out:
+ * Failed, and Expired - which is what the service does to a session nobody
+ * connects to. Waiting through Expired wasted a run.
+ *
+ * Both of the states worth waiting for are accepted because the order is not
+ * guaranteed: measured on this account, a session went Provisioning ->
+ * Provisioned without ever reporting ReadyToConnect, and a wait that insisted
+ * on ReadyToConnect sat there until the service expired it. */
+static bool wait_for_state(const Session &s, const char *want,
+                           const char *or_else, int seconds,
+                           std::string *reached)
 {
     std::string state, err;
     for (int i = 0; i < seconds; i += 2) {
@@ -891,17 +905,22 @@ static bool wait_for_state(const Session &s, const char *want, int seconds)
             state = now;
             say("  state %s", state.c_str());
         }
-        if (state == want) {
+        if (state == want || (or_else && state == or_else)) {
+            if (reached) {
+                *reached = state;
+            }
             return true;
         }
-        if (state == "Failed") {
-            say("RESULT: the service failed the session%s%s",
+        if (state == "Failed" || state == "Expired") {
+            say("RESULT: the service %s the session%s%s",
+                state == "Expired" ? "expired" : "failed",
                 err.empty() ? "" : ": ", err.c_str());
             return false;
         }
         sleep_ms(2000);
     }
-    say("RESULT: timed out waiting for %s (last state %s).", want,
+    say("RESULT: timed out waiting for %s%s%s (last state %s).", want,
+        or_else ? " or " : "", or_else ? or_else : "",
         state.empty() ? "none" : state.c_str());
     return false;
 }
@@ -1062,9 +1081,38 @@ static void send_client_config(const Channels &ch)
     send_text(ch.message, jdump(tx));
 }
 
+/* libdatachannel throws from its own threads - SctpTransport::connect() and
+ * every setsockopt around it do - and an exception that escapes a thread is
+ * std::terminate, which on this console ends the process with nothing printed
+ * at all. The session probe's log simply stopped mid-sentence twice, and that
+ * is what it looked like.
+ *
+ * So name it. This runs before the process goes, prints what was thrown, and
+ * uses _exit to get out without unwinding anything that is already broken. */
+static void on_terminate()
+{
+    std::printf("\n[" TAG "] *** TERMINATE: something threw and nobody caught "
+                "it ***\n");
+    try {
+        std::exception_ptr e = std::current_exception();
+        if (e) {
+            std::rethrow_exception(e);
+        }
+        std::printf("[" TAG "]   (no exception in flight - a direct call to "
+                    "terminate or abort)\n");
+    } catch (const std::exception &ex) {
+        std::printf("[" TAG "]   what(): %s\n", ex.what());
+    } catch (...) {
+        std::printf("[" TAG "]   a non-standard exception\n");
+    }
+    std::fflush(stdout);
+    _exit(1);
+}
+
 int main()
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    std::set_terminate(on_terminate);
     say("start");
 
     curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -1152,46 +1200,54 @@ int main()
     try {
         /* ---- wait for a server ---- */
         say("waiting for the session to be ready");
-        if (!wait_for_state(s, "ReadyToConnect", 180)) {
+        std::string reached;
+        if (!wait_for_state(s, "ReadyToConnect", "Provisioned", 180, &reached)) {
             stop_session(s);
             curl_global_cleanup();
             return 1;
         }
 
-        /* ---- the console-transfer token, then connect ---- */
-        say("buying the console-transfer token the connect step wants");
-        static char transfer[XC_TOKEN_MAX];
-        if (!xc_auth_transfer_token(&s.auth, transfer, sizeof transfer, TAG)) {
-            say("RESULT: could not get a console-transfer token, so the "
-                "session cannot be connected.");
-            stop_session(s);
-            curl_global_cleanup();
-            return 1;
-        }
-        if (!session_connect(s, transfer)) {
-            say("RESULT: the connect step was refused.");
-            stop_session(s);
-            curl_global_cleanup();
-            return 1;
-        }
-        say("  connect accepted");
+        /* The connect step belongs to ReadyToConnect. A session that went
+         * straight to Provisioned has had it done for it, and asking again
+         * only risks a refusal. */
+        if (reached == "ReadyToConnect") {
+            say("buying the console-transfer token the connect step wants");
+            static char transfer[XC_TOKEN_MAX];
+            if (!xc_auth_transfer_token(&s.auth, transfer, sizeof transfer,
+                                        TAG)) {
+                say("RESULT: could not get a console-transfer token, so the "
+                    "session cannot be connected.");
+                stop_session(s);
+                curl_global_cleanup();
+                return 1;
+            }
+            if (!session_connect(s, transfer)) {
+                say("RESULT: the connect step was refused.");
+                stop_session(s);
+                curl_global_cleanup();
+                return 1;
+            }
+            say("  connect accepted");
 
-        /* The connect step does not finish the job. Measured: the session is
-         * still ReadyToConnect right after it, and the SDP exchange is refused
-         * with SessionNotConnectable ("only supported for provisioned
-         * sessions") until the state reaches Provisioned. So wait again. */
-        say("waiting for the session to be provisioned");
-        if (!wait_for_state(s, "Provisioned", 180)) {
-            stop_session(s);
-            curl_global_cleanup();
-            return 1;
+            /* Connect does not finish the job. Measured: the session is still
+             * ReadyToConnect right after it, and the SDP exchange is refused
+             * with SessionNotConnectable ("only supported for provisioned
+             * sessions") until the state reaches Provisioned. */
+            say("waiting for the session to be provisioned");
+            if (!wait_for_state(s, "Provisioned", nullptr, 180, nullptr)) {
+                stop_session(s);
+                curl_global_cleanup();
+                return 1;
+            }
+        } else {
+            say("  already provisioned - no connect step needed");
         }
 
         /* ---- WebRTC ---- */
         /* Debug, because libjuice names the socket family it opened and
          * every endpoint it sends a STUN message to. Guessing at which send
          * got EPERM has cost three runs; this makes the library say it. */
-        rtc::InitLogger(rtc::LogLevel::Debug);
+        rtc::InitLogger(rtc::LogLevel::Verbose);
 
         rtc::Configuration config;
         config.disableAutoNegotiation = true;

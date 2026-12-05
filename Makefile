@@ -61,7 +61,7 @@ IHS_INC := -I$(IHS_SRC)/include -I$(IHS_SRC)/src/hid/sdl/include \
            -I$(IHS_BUILD)/src/hid/sdl/gen_include
 IHS_DEP_LIBS := -lprotobuf-c -lmbedcrypto
 
-CFLAGS := -Wall -Werror -g -Ithird_party/qrcodegen
+CFLAGS := -Wall -Werror -g -Ithird_party/qrcodegen -Ithird_party/stb
 # -Wno-unknown-pragmas: ihslib's own public hid.h carries a CLion "#pragma ide"
 # that clang does not know, and -Werror would reject it. Everything else stays
 # strict.

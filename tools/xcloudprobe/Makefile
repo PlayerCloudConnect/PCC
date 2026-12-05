@@ -51,12 +51,14 @@ LDLIBS := -Wl,--start-group \
 HTTPS_ELF := httpsprobe.elf
 AUTH_ELF  := authprobe.elf
 SESS_ELF  := sessionprobe.elf
+SCTP_ELF  := sctpprobe.elf
+CAT_ELF   := catalogprobe.elf
 
 # The auth chain's own dependencies: libcurl and the TLS stack, with the
 # transitive set pulled from pkg-config exactly as PCC's own Makefile does.
 CURL_LIBS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --static --libs libcurl openssl)
 
-all: $(ELF) $(HTTPS_ELF) $(AUTH_ELF) $(SESS_ELF)
+all: $(ELF) $(HTTPS_ELF) $(AUTH_ELF) $(SESS_ELF) $(SCTP_ELF) $(CAT_ELF)
 
 $(ELF): main.cpp $(RTC_ARCHIVES)
 	$(CXX) $(CXXFLAGS) -o $@ $^ -L$(SDK_HB)/lib $(LDLIBS)
@@ -95,8 +97,28 @@ $(SESS_ELF): session.cpp build/pcc_xbox.o $(PCC_SRC)/pcc_xbox.h $(RTC_ARCHIVES)
 	    -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl \
 	    -lSceRandom -Wl,--end-group
 
+# usrsctp on its own. Over WebRTC it uses AF_CONN and never touches a socket,
+# so this needs no network, no sign-in and no cloud session: it isolates the
+# crash the session probe hits as SCTP starts, and runs in seconds.
+$(SCTP_ELF): sctp.cpp $(RTC_ARCHIVES)
+	$(CXX) -Wall -Werror -g -std=c++17 \
+	    -I$(RTC_SRC)/deps/usrsctp/usrsctplib \
+	    -I$(SDK_HB)/include -o $@ sctp.cpp \
+	    $(RTC_BUILD)/deps/usrsctp/usrsctplib/libusrsctp.a \
+	    -pthread -lm -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl
+
+# The store catalogue: names and box art for the account's titles. No WebRTC,
+# no cloud session, so it runs in seconds - which is what PCC's game grid needs
+# to be built against.
+$(CAT_ELF): catalog.c $(PCC_SRC)/pcc_xbox.c $(PCC_SRC)/pcc_xbox.h
+	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -I$(PCC_SRC) -o $@ \
+	    catalog.c $(PCC_SRC)/pcc_xbox.c \
+	    -L$(SDK_HB)/lib -Wl,--start-group $(CURL_LIBS) -ljson-c \
+	    -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl \
+	    -lSceRandom -Wl,--end-group
+
 clean:
-	rm -f $(ELF) $(HTTPS_ELF) $(AUTH_ELF) $(SESS_ELF)
+	rm -f $(ELF) $(HTTPS_ELF) $(AUTH_ELF) $(SESS_ELF) $(SCTP_ELF) $(CAT_ELF)
 	rm -rf build
 
 run: $(ELF)
