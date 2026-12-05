@@ -1,4 +1,5 @@
 /* PCC Steam Remote Play — see pcc_steam.h. */
+#include "pcc_secret.h"
 #include "pcc_steam.h"
 
 #include <stdio.h>
@@ -81,14 +82,13 @@ typedef struct steam_file {
 
 static int identity_load(PccSteam *st)
 {
-    FILE *f = fopen(STEAM_PATH, "rb");
-    if (!f) {
-        return -1;
-    }
+    /* Anything left at the old path moves in and is deleted: it was being
+     * served over HTTP by websrv, which publishes all of /data/homebrew. */
+    pcc_secret_migrate_file(STEAM_PATH, "steam");
+
     SteamFile sf;
-    size_t rd = fread(&sf, 1, sizeof sf, f);
-    fclose(f);
-    if (rd != sizeof sf || sf.magic != STEAM_MAGIC || sf.version != STEAM_VER) {
+    if (pcc_secret_read("steam", &sf, sizeof sf) != (long)sizeof sf
+        || sf.magic != STEAM_MAGIC || sf.version != STEAM_VER) {
         return -1;
     }
     st->device_id = sf.device_id;
@@ -98,19 +98,13 @@ static int identity_load(PccSteam *st)
 
 static int identity_save(const PccSteam *st)
 {
-    FILE *f = fopen(STEAM_PATH, "wb");
-    if (!f) {
-        return -1;
-    }
     SteamFile sf;
     memset(&sf, 0, sizeof sf);
     sf.magic = STEAM_MAGIC;
     sf.version = STEAM_VER;
     sf.device_id = st->device_id;
     memcpy(sf.secret, st->secret, sizeof sf.secret);
-    int ok = (fwrite(&sf, sizeof sf, 1, f) == 1);
-    fclose(f);
-    return ok ? 0 : -1;
+    return pcc_secret_write("steam", &sf, sizeof sf);
 }
 
 static void identity_create(PccSteam *st)

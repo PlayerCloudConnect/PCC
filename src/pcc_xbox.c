@@ -13,6 +13,7 @@
  * what the xbox.com web client sends. The client id is a public OAuth client
  * of play.xbox.com, so there is no registration involved.
  */
+#include "pcc_secret.h"
 #include "pcc_xbox.h"
 
 #include <errno.h>
@@ -258,12 +259,16 @@ const char *xc_device_info(void)
 
 static int store_load(char *out, size_t outsz)
 {
-    FILE *f = fopen(XC_TOKEN_STORE, "rb");
-    if (!f) {
+    /* Anything left at the old path moves in and is deleted: websrv publishes
+     * all of /data/homebrew over HTTP with no authentication, and this is a
+     * token that can act as the account for ninety days. */
+    pcc_secret_migrate_file(XC_TOKEN_STORE, "xbox");
+
+    long got = pcc_secret_read("xbox", out, outsz - 1);
+    if (got <= 0) {
         return 0;
     }
-    size_t n = fread(out, 1, outsz - 1, f);
-    fclose(f);
+    size_t n = (size_t)got;
     out[n] = '\0';
     /* Trailing newline from anything that touched it by hand. */
     while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) {
@@ -274,19 +279,9 @@ static int store_load(char *out, size_t outsz)
 
 static void store_save(const char *refresh)
 {
-    /* 0600: it is a credential, and the only copy. O_TRUNC rather than a
-     * rename because /data is the console's own filesystem and there is
-     * nothing else writing this file. */
-    int fd = open(XC_TOKEN_STORE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) {
-        printf("  (could not keep the sign-in: %s)\n", strerror(errno));
-        return;
+    if (pcc_secret_write("xbox", refresh, strlen(refresh)) != 0) {
+        printf("  (could not keep the sign-in)\n");
     }
-    size_t len = strlen(refresh);
-    if (write(fd, refresh, len) != (ssize_t)len) {
-        printf("  (could not keep the sign-in: short write)\n");
-    }
-    close(fd);
 }
 
 /* ----- step 1+2: an MSA access token ------------------------------------- */
@@ -469,7 +464,13 @@ int xc_auth_have_stored(void)
 
 int xc_auth_forget(void)
 {
-    return unlink(XC_TOKEN_STORE) == 0;
+    /* Both places: the encrypted one, and any plaintext leftover that has not
+     * been migrated yet. */
+    int gone = pcc_secret_delete("xbox");
+    if (unlink(XC_TOKEN_STORE) == 0) {
+        gone = 1;
+    }
+    return gone;
 }
 
 /* ----- the chain --------------------------------------------------------- */

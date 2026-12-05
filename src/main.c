@@ -42,7 +42,7 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.8.1"
+#define PCC_VERSION "1.9.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {

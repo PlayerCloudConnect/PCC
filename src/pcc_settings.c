@@ -1,4 +1,5 @@
 /* PCC persisted settings — see pcc_settings.h. */
+#include "pcc_secret.h"
 #include "pcc_settings.h"
 
 #include <stdio.h>
@@ -93,6 +94,24 @@ void pcc_settings_sweep_legacy(const PccSettings *s)
     if (access(LEGACY_NPSSO_PATH, F_OK) == 0 && s->npsso[0]) {
         pending = 1;
     }
+
+    /* And a settings.cfg written by a version that still kept the PSN token
+     * in it: one save drops the line, because save() no longer writes it.
+     * Checked by reading the file rather than by remembering a flag from
+     * load(), so this works however the value arrived. */
+    FILE *cf = fopen(SETTINGS_PATH, "r");
+    if (cf) {
+        char line[256];
+        while (fgets(line, sizeof line, cf)) {
+            if (strncmp(line, "npsso=", 6) == 0 && line[6] != '\n'
+                && line[6] != '\0') {
+                pending = 1;
+                break;
+            }
+        }
+        fclose(cf);
+    }
+
     if (pending) {
         pcc_settings_save(s);
     }
@@ -175,6 +194,11 @@ int pcc_settings_load(PccSettings *s)
             snprintf(s->account_id, sizeof s->account_id, "%s", v);
         }
         else if (strcmp(k, "npsso") == 0) {
+            /* Still read, because an existing install has it here - but it
+             * does not stay: pcc_settings_save() writes it to the encrypted
+             * store instead, and settings.cfg stops carrying it. websrv
+             * publishes all of /data/homebrew over HTTP, and this token can
+             * act as the user's PlayStation account until it lapses. */
             snprintf(s->npsso, sizeof s->npsso, "%s", v);
         }
     }
@@ -195,6 +219,18 @@ int pcc_settings_load(PccSettings *s)
     }
     if (s->exit_combo < 0 || s->exit_combo >= PCC_EXIT_COMBO_COUNT) {
         s->exit_combo = PCC_EXIT_L1R1_TOUCHPAD;
+    }
+    /* Having read a token out of settings.cfg, the file wants rewriting so
+     * the line goes away. pcc_settings_sweep_legacy() is what main() calls
+     * for exactly this, and it already saves when it has moved something. */
+    /* The encrypted store wins over anything still in settings.cfg: on the
+     * first launch after upgrading they are the same, and after the next save
+     * the file no longer has it. */
+    char kept[sizeof s->npsso];
+    long got = pcc_secret_read("npsso", kept, sizeof kept - 1);
+    if (got > 0) {
+        kept[got] = '\0';
+        snprintf(s->npsso, sizeof s->npsso, "%s", kept);
     }
     if (!s->npsso[0]) {
         import_legacy_npsso(s);
@@ -220,7 +256,16 @@ int pcc_settings_save(const PccSettings *s)
     fprintf(f, "dualsense=%d\n",  s->dualsense);
     fprintf(f, "exit_combo=%d\n", s->exit_combo);
     fprintf(f, "account_id=%s\n", s->account_id);
-    fprintf(f, "npsso=%s\n", s->npsso);
+    /* Deliberately NOT written here any more. settings.cfg is plain text in
+     * a folder websrv serves to the network; the token goes to the encrypted
+     * store outside it. Anything an older version left behind is gone from
+     * the file the moment this runs, because the line is simply not
+     * reproduced. */
+    if (s->npsso[0]) {
+        pcc_secret_write("npsso", s->npsso, strlen(s->npsso));
+    } else {
+        pcc_secret_delete("npsso");
+    }
     fclose(f);
     /* settings.cfg now holds what the side files carried, so drop them - a
      * credential should exist in one place only. Each is removed only if its

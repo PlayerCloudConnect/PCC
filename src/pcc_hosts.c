@@ -1,5 +1,6 @@
 /* PCC registered-host store — see pcc_hosts.h. */
 #include "pcc_hosts.h"
+#include "pcc_secret.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -45,40 +46,49 @@ int pcc_hosts_load(PccHostStore *st)
 {
     memset(st, 0, sizeof *st);
 
-    FILE *f = fopen(HOSTS_PATH, "rb");
-    if (!f) {
+    /* Anything left at the old path moves in and is deleted. These are the
+     * registration keys: with them, someone can stream from the user's own
+     * console, and websrv was serving them over HTTP to the whole network. */
+    pcc_secret_migrate_file(HOSTS_PATH, "hosts");
+
+    static uint8_t blob[sizeof(HostsHeader)
+                        + PCC_HOSTS_MAX * sizeof(((PccHostStore *)0)->e[0])];
+    long len = pcc_secret_read("hosts", blob, sizeof blob);
+    if (len < (long)sizeof(HostsHeader)) {
         return import_legacy(st);
     }
 
     HostsHeader h;
-    if (fread(&h, 1, sizeof h, f) != sizeof h
-        || h.magic != HOSTS_MAGIC || h.version != HOSTS_VERSION) {
-        fclose(f);
+    memcpy(&h, blob, sizeof h);
+    if (h.magic != HOSTS_MAGIC || h.version != HOSTS_VERSION) {
         return import_legacy(st);
     }
     uint32_t n = h.count > PCC_HOSTS_MAX ? PCC_HOSTS_MAX : h.count;
+    size_t off = sizeof h;
     for (uint32_t i = 0; i < n; i++) {
-        if (fread(&st->e[i], 1, sizeof st->e[i], f) != sizeof st->e[i]) {
+        if (off + sizeof st->e[i] > (size_t)len) {
             break;
         }
+        memcpy(&st->e[i], blob + off, sizeof st->e[i]);
+        off += sizeof st->e[i];
         st->count++;
     }
-    fclose(f);
     return st->count;
 }
 
 int pcc_hosts_save(const PccHostStore *st)
 {
-    FILE *f = fopen(HOSTS_PATH, "wb");
-    if (!f) {
-        return -1;
-    }
+    static uint8_t blob[sizeof(HostsHeader)
+                        + PCC_HOSTS_MAX * sizeof(((PccHostStore *)0)->e[0])];
     HostsHeader h = { HOSTS_MAGIC, HOSTS_VERSION, (uint32_t)st->count, 0 };
-    int ok = (fwrite(&h, sizeof h, 1, f) == 1);
-    for (int i = 0; i < st->count && ok; i++) {
-        ok = (fwrite(&st->e[i], sizeof st->e[i], 1, f) == 1);
+    size_t off = 0;
+    memcpy(blob, &h, sizeof h);
+    off += sizeof h;
+    for (int i = 0; i < st->count; i++) {
+        memcpy(blob + off, &st->e[i], sizeof st->e[i]);
+        off += sizeof st->e[i];
     }
-    fclose(f);
+    int ok = pcc_secret_write("hosts", blob, off) == 0;
     if (ok) {
         /* hosts.dat is now authoritative. Drop the pre-registry file rather
          * than leave a second copy of the pairing keys on the console — it
