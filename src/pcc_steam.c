@@ -24,11 +24,7 @@
  * wants real randomness rather than a hash of the clock. */
 int sceRandomGetRandomNumber(uint8_t *buf, size_t size);
 
-/* DualSense button indices in the SDL ps5 joystick btn_map order, as used
- * everywhere else in PCC. */
-#define BTN_TOUCHPAD 4
-#define BTN_L1       9
-#define BTN_R1      10
+/* Hold the exit combo this long for it to fire, as on the Remote Play path. */
 #define COMBO_MS  1000
 
 /* ----- logging ----------------------------------------------------------- */
@@ -634,14 +630,11 @@ static void audio_stop(IHS_Session *session, void *context)
 
 /* -- the loop -- */
 
-static int combo_held(SDL_Joystick *pad, Uint32 *since)
+static int combo_held(SDL_Joystick *pad, unsigned mask, Uint32 *since)
 {
-    if (!pad) {
-        return 0;
-    }
-    int down = SDL_JoystickGetButton(pad, BTN_L1)
-               && SDL_JoystickGetButton(pad, BTN_R1)
-               && SDL_JoystickGetButton(pad, BTN_TOUCHPAD);
+    /* No ScePad read on this path: the pad is ihslib's, and PCC only watches
+     * SDL's view of it for the combo. */
+    int down = pcc_combo_held_sdl(pad, mask);
     if (!down) {
         *since = 0;
         return 0;
@@ -750,7 +743,7 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
                 IHS_HIDHandleSDLEvent(session, &e);
             }
         }
-        if (combo_held(ui->pad, &combo_since)) {
+        if (combo_held(ui->pad, pcc_settings_exit_mask(set), &combo_since)) {
             quit = 1;
         }
         if (!ctx.connected && SDL_GetTicks() - t0 > 20000) {

@@ -31,6 +31,10 @@ typedef struct pcc_stream_ui {
     SDL_Surface  *titleTx;    /* header title for prompt screens, may be NULL */
 } PccStreamUi;
 
+/* True if every button in `mask` (PCC_CB_*) is held on the SDL joystick.
+ * Shared with the Steam path, which has no ScePad read of its own. */
+int pcc_combo_held_sdl(SDL_Joystick *pad, unsigned mask);
+
 /* Stream `host` using the credentials in `reg` and the profile in `set`.
  * Blocks, rendering frames, until the host quits or the user holds L1+R1+
  * Touchpad for about a second. Writes a result into status[status_sz].

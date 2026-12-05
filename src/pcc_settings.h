@@ -19,7 +19,30 @@ typedef struct pcc_settings {
     int dualsense;    /* rumble + lightbar passthrough from the host */
     char account_id[64];  /* base64 PSN Account ID (needed to register) */
     char npsso[80];       /* PSN sign-in token, for cloud streaming only */
+    int  exit_combo;      /* PCC_EXIT_*: how to leave a stream */
 } PccSettings;
+
+/* How to leave a stream, held for about a second. All three are deliberately
+ * awkward: every face and menu button is forwarded to the game, so a
+ * comfortable combo is one that fires while playing. L1+R1+Options is not on
+ * the list because the Remote Play path already uses it for the PS button. */
+#define PCC_EXIT_L1R1_TOUCHPAD 0
+#define PCC_EXIT_L3R3_TOUCHPAD 1
+#define PCC_EXIT_L1R1_L3R3     2
+#define PCC_EXIT_COMBO_COUNT   3
+
+/* A combo as logical buttons, which each input path translates into its own
+ * numbering - ScePad bits, SDL joystick indices or chiaki's button flags. */
+#define PCC_CB_L1       0x01
+#define PCC_CB_R1       0x02
+#define PCC_CB_L3       0x04
+#define PCC_CB_R3       0x08
+#define PCC_CB_TOUCHPAD 0x10
+#define PCC_CB_OPTIONS  0x20
+
+/* The buttons the chosen exit combo needs, and its name for the UI. */
+unsigned    pcc_settings_exit_mask(const PccSettings *s);
+const char *pcc_settings_exit_name(int which);
 
 void pcc_settings_defaults(PccSettings *s);
 
@@ -38,7 +61,7 @@ void pcc_settings_sweep_legacy(const PccSettings *s);
 /* Human-readable value of row `i` into buf; `nrows` rows exist. Cross/Left/
  * Right on a row calls pcc_settings_cycle(), which steps only through
  * values `lim` allows (pass NULL for no limits). */
-#define PCC_SETTINGS_ROWS 6
+#define PCC_SETTINGS_ROWS 7
 const char *pcc_settings_row_label(int i);
 void        pcc_settings_row_value(const PccSettings *s, int i, char *buf, int bufsz);
 void        pcc_settings_cycle(PccSettings *s, int i, int dir, const PccLimits *lim);

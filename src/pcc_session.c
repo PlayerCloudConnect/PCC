@@ -255,6 +255,65 @@ static void build_connect_info(const PccHost *host, const PccHostEntry *reg,
     }
 }
 
+/* ----- combos ------------------------------------------------------------ */
+
+/* PCC_CB_* in the three numberings that matter. The tables are the only place
+ * the mapping lives, so a new combo choice needs no new detection code. */
+int pcc_combo_held_sdl(SDL_Joystick *pad, unsigned mask)
+{
+    static const struct { unsigned cb; int sdl; } map[] = {
+        { PCC_CB_L1,       SDLB_L1 },
+        { PCC_CB_R1,       SDLB_R1 },
+        { PCC_CB_L3,       SDLB_L3 },
+        { PCC_CB_R3,       SDLB_R3 },
+        { PCC_CB_TOUCHPAD, SDLB_TOUCHPAD },
+        { PCC_CB_OPTIONS,  SDLB_OPTIONS },
+    };
+    if (!pad || !mask) {
+        return 0;
+    }
+    for (int i = 0; i < (int)(sizeof map / sizeof map[0]); i++) {
+        if ((mask & map[i].cb) && !SDL_JoystickGetButton(pad, map[i].sdl)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int combo_held_raw(uint32_t raw, unsigned mask)
+{
+    static const struct { unsigned cb; uint32_t pad; } map[] = {
+        { PCC_CB_L1,       PCC_PAD_L1 },
+        { PCC_CB_R1,       PCC_PAD_R1 },
+        { PCC_CB_L3,       PCC_PAD_L3 },
+        { PCC_CB_R3,       PCC_PAD_R3 },
+        { PCC_CB_TOUCHPAD, PCC_PAD_TOUCHPAD },
+        { PCC_CB_OPTIONS,  PCC_PAD_OPTIONS },
+    };
+    if (!mask) {
+        return 0;
+    }
+    for (int i = 0; i < (int)(sizeof map / sizeof map[0]); i++) {
+        if ((mask & map[i].cb) && !(raw & map[i].pad)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The chiaki flags for a combo, so the presses can be kept from the game. */
+static uint32_t combo_chiaki_bits(unsigned mask)
+{
+    uint32_t b = 0;
+    if (mask & PCC_CB_L1)       b |= CHIAKI_CONTROLLER_BUTTON_L1;
+    if (mask & PCC_CB_R1)       b |= CHIAKI_CONTROLLER_BUTTON_R1;
+    if (mask & PCC_CB_L3)       b |= CHIAKI_CONTROLLER_BUTTON_L3;
+    if (mask & PCC_CB_R3)       b |= CHIAKI_CONTROLLER_BUTTON_R3;
+    if (mask & PCC_CB_TOUCHPAD) b |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+    if (mask & PCC_CB_OPTIONS)  b |= CHIAKI_CONTROLLER_BUTTON_OPTIONS;
+    return b;
+}
+
 /* ----- stats overlay ----------------------------------------------------- */
 
 typedef struct stats {
@@ -443,7 +502,11 @@ static int stream_run(ChiakiLog *log, ChiakiConnectInfo *info, ChiakiCodec codec
             }
         }
 
-        /* Read the pad and work out whether one of our combos is held. */
+        /* Read the pad and work out whether one of our combos is held. The
+         * exit combo is the user's choice; the PS-button one is fixed, and the
+         * choices deliberately exclude it. */
+        const unsigned quit_mask = pcc_settings_exit_mask(set);
+        const unsigned home_mask = PCC_CB_L1 | PCC_CB_R1 | PCC_CB_OPTIONS;
         ChiakiControllerState cs;
         int quit_held = 0, home_held = 0;
         if (direct_input) {
@@ -451,25 +514,20 @@ static int stream_run(ChiakiLog *log, ChiakiConnectInfo *info, ChiakiCodec codec
             if (pcc_input_poll(&in, &cs, &raw) != 0) {
                 chiaki_controller_state_set_idle(&cs);
             }
-            quit_held = (raw & PCC_PAD_L1) && (raw & PCC_PAD_R1) && (raw & PCC_PAD_TOUCHPAD);
-            home_held = (raw & PCC_PAD_L1) && (raw & PCC_PAD_R1) && (raw & PCC_PAD_OPTIONS);
+            quit_held = combo_held_raw(raw, quit_mask);
+            home_held = combo_held_raw(raw, home_mask);
         } else {
             poll_controller_sdl(ui->pad, &cs);
-            if (ui->pad) {
-                quit_held = SDL_JoystickGetButton(ui->pad, SDLB_L1)
-                         && SDL_JoystickGetButton(ui->pad, SDLB_R1)
-                         && SDL_JoystickGetButton(ui->pad, SDLB_TOUCHPAD);
-                home_held = SDL_JoystickGetButton(ui->pad, SDLB_L1)
-                         && SDL_JoystickGetButton(ui->pad, SDLB_R1)
-                         && SDL_JoystickGetButton(ui->pad, SDLB_OPTIONS);
-            }
+            quit_held = pcc_combo_held_sdl(ui->pad, quit_mask);
+            home_held = pcc_combo_held_sdl(ui->pad, home_mask);
         }
-        if (quit_held || home_held) {
-            /* Don't let the combo itself reach the game. */
-            cs.buttons &= ~(uint32_t)(CHIAKI_CONTROLLER_BUTTON_L1
-                                      | CHIAKI_CONTROLLER_BUTTON_R1
-                                      | CHIAKI_CONTROLLER_BUTTON_TOUCHPAD
-                                      | CHIAKI_CONTROLLER_BUTTON_OPTIONS);
+        /* Don't let the combo itself reach the game - only the buttons of
+         * whichever combo is actually held. */
+        if (quit_held) {
+            cs.buttons &= ~combo_chiaki_bits(quit_mask);
+        }
+        if (home_held) {
+            cs.buttons &= ~combo_chiaki_bits(home_mask);
         }
         chiaki_session_set_controller_state(&session, &cs);
 

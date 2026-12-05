@@ -66,7 +66,7 @@ Three problems this solves, and why streaming is the right shape for each:
 
 Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
 consoles on the LAN, pairs with them, and streams live video + audio with full
-controller feedback. Current version: **1.4.4**.
+controller feedback. Current version: **1.5.0**.
 
 | Done | |
 |---|---|
@@ -78,7 +78,7 @@ controller feedback. Current version: **1.4.4**.
 | Wake | wakeup packet to a console in rest mode |
 | Stream | H.264/H.265 software decode + display, Opus audio out |
 | Input | full DualSense up (touchpad + motion), rumble + lightbar down |
-| Settings | resolution, fps, codec, bitrate, stats overlay, pad feedback |
+| Settings | resolution, fps, codec, bitrate, stats overlay, pad feedback, exit combo |
 | Capability limits | 1080p60 by default, offered only within what the display and host can do |
 | PS Plus cloud | catalogue + provisioning + stream, built but unproven (needs Premium) |
 | Steam Remote Play | **works** - discovery, pairing and streaming, all proven on the console |
@@ -165,8 +165,13 @@ In the stream:
 
 | Hold | |
 |---|---|
-| L1 + R1 + Touchpad | leave the stream |
+| the exit combo | leave the stream |
 | L1 + R1 + Options | PS button (host home screen) |
+
+The exit combo is a Settings row: **L1+R1+Touchpad** (default), **L3+R3+Touchpad**
+or **L1+R1+L3+R3**. All three are awkward on purpose - every face and menu
+button is forwarded to the game, so a comfortable combo is one that fires while
+you play. L1+R1+Options is not offered because it is the PS button above.
 
 The **Signing in** screen on the main menu says what each backend needs — the
 Remote Play PIN, where the NPSSO comes from and how long it lasts, and, for
@@ -246,8 +251,8 @@ way, is set on the PC, and is given by the client on every connect; PCC prompts
 for that one if a host asks when streaming starts. The device identity a paired host remembers lives in `steam.dat` — delete
 it and every PC needs pairing again.
 
-Hold **L1 + R1 + Touchpad** for a second to leave a stream, as on the Remote
-Play path. One difference: those three buttons are not masked from the host
+Hold the exit combo for a second to leave a stream, as on the Remote Play
+path. One difference: those three buttons are not masked from the host
 here, because the pad travels as HID reports rather than through PCC's own
 ScePad read, so Steam sees them held too.
 

@@ -38,7 +38,7 @@
 #include "pcc_steam.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.4.4"
+#define PCC_VERSION "1.5.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -204,6 +204,18 @@ static int host_kind_from_store(const PccHostStore *st)
         }
     }
     return PCC_HOST_PS4;
+}
+
+/* "Connecting..." naming whichever exit combo is configured. Spelling the
+ * combo into each prompt by hand would leave them lying the moment the setting
+ * changed. */
+static void connect_busy(SDL_Window *win, SDL_Surface *titleTx, TTF_Font *f,
+                         const PccSettings *set)
+{
+    char msg[160];
+    snprintf(msg, sizeof msg, "Connecting...  (hold %s to leave the stream)",
+             pcc_settings_exit_name(set->exit_combo));
+    pcc_ui_busy(win, titleTx, f, msg);
 }
 
 static void free_surfaces(SDL_Surface **arr, int n)
@@ -657,9 +669,13 @@ int main(void)
                     if (at < 0) {
                         snprintf(st, sizeof st, "'%s' isn't paired yet - press Square", h->name);
                     } else {
-                        pcc_ui_busy(win, titleTx, fItem,
-                                    "Connecting...  (hold L1+R1+Touchpad to leave the stream)");
-                        pcc_notify("PCC: connecting... hold L1+R1+Touchpad to exit");
+                        connect_busy(win, titleTx, fItem, &set);
+                        {
+                            char m[140];
+                            snprintf(m, sizeof m, "PCC: connecting... hold %s to exit",
+                                     pcc_settings_exit_name(set.exit_combo));
+                            pcc_notify(m);
+                        }
                         PccStreamUi sui = { win, pad, fItem, fSmall, titleTx };
                         pcc_session_stream(&chiaki_log_obj, h, &store.e[at], &set,
                                            &sui, st, sizeof st);
@@ -900,8 +916,7 @@ int main(void)
                         }
                     }
                     if (ok == 0) {
-                        pcc_ui_busy(win, titleTx, fItem,
-                                    "Connecting...  (hold L1+R1+Touchpad to leave the stream)");
+                        connect_busy(win, titleTx, fItem, &set);
                         pcc_notify("PCC: connecting to Steam...");
                         PccStreamUi sui = { win, pad, fItem, fSmall, titleTx };
                         pcc_steam_stream(&sv.st, &set, &sui, stm, sizeof stm);
@@ -947,8 +962,7 @@ int main(void)
                                             &cv.cat.t[cv.sel], &set, &cs,
                                             cloud_progress, &cui,
                                             st, sizeof st) == 0) {
-                        pcc_ui_busy(win, titleTx, fItem,
-                                    "Connecting...  (hold L1+R1+Touchpad to leave the stream)");
+                        connect_busy(win, titleTx, fItem, &set);
                         PccStreamUi sui = { win, pad, fItem, fSmall, titleTx };
                         pcc_session_stream_cloud(&chiaki_log_obj, &cs, &set,
                                                  &sui, st, sizeof st);
@@ -1064,18 +1078,20 @@ int main(void)
             pcc_ui_blit(s, pv.result, x - 180, SCR_H - 140);
         } else if (view == VIEW_SETTINGS) {
             for (int i = 0; i < SET_ROWS; i++) {
-                int y = y0 + i * 92;
-                SDL_Rect row = { x - 180, y, rowW + 360, 76 };
+                /* Pitch tightened for the ninth row: the stream profile, the
+                 * exit combo and the two credentials. */
+                int y = y0 + i * 76;
+                SDL_Rect row = { x - 180, y, rowW + 360, 66 };
                 SDL_FillRect(s, &row, (i == setSel) ? rowSel : rowOff);
                 if (i == setSel) {
-                    SDL_Rect mark = { x - 208, y, 14, 76 };
+                    SDL_Rect mark = { x - 208, y, 14, 66 };
                     SDL_FillRect(s, &mark, accent);
                 }
                 pcc_ui_blit(s, setLabelTx[i], x - 150,
-                            y + (76 - (setLabelTx[i] ? setLabelTx[i]->h : 0)) / 2);
+                            y + (66 - (setLabelTx[i] ? setLabelTx[i]->h : 0)) / 2);
                 if (setValueTx[i]) {
                     pcc_ui_blit(s, setValueTx[i], x + rowW + 150 - setValueTx[i]->w,
-                                y + (76 - setValueTx[i]->h) / 2);
+                                y + (66 - setValueTx[i]->h) / 2);
                 }
             }
             SDL_Surface *hint = pcc_ui_render(fSmall,
@@ -1199,10 +1215,13 @@ int main(void)
                 }
             }
             if (fSmall) {
-                SDL_Surface *note = pcc_ui_render(fSmall,
+                char foot[260];
+                snprintf(foot, sizeof foot,
                     "Pair once per PC: Square shows a PIN to type into Steam > Settings > "
-                    "Remote Play > Pair Steam Link.  Hold L1+R1+Touchpad to leave a stream. "
-                    "Decode is software, so 720p is the safer setting.");
+                    "Remote Play > Pair Steam Link.  Hold %s to leave a stream. "
+                    "Decode is software, so 720p is the safer setting.",
+                    pcc_settings_exit_name(set.exit_combo));
+                SDL_Surface *note = pcc_ui_render(fSmall, foot);
                 if (note) {
                     pcc_ui_blit(s, note, x - 180, SCR_H - 170);
                     SDL_FreeSurface(note);

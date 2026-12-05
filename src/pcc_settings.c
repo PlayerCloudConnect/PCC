@@ -20,6 +20,25 @@ void pcc_settings_defaults(PccSettings *s)
     s->bitrate    = 30000;
     s->show_stats = 0;
     s->dualsense  = 1;
+    s->exit_combo = PCC_EXIT_L1R1_TOUCHPAD;
+}
+
+unsigned pcc_settings_exit_mask(const PccSettings *s)
+{
+    switch (s->exit_combo) {
+    case PCC_EXIT_L3R3_TOUCHPAD: return PCC_CB_L3 | PCC_CB_R3 | PCC_CB_TOUCHPAD;
+    case PCC_EXIT_L1R1_L3R3:     return PCC_CB_L1 | PCC_CB_R1 | PCC_CB_L3 | PCC_CB_R3;
+    default:                     return PCC_CB_L1 | PCC_CB_R1 | PCC_CB_TOUCHPAD;
+    }
+}
+
+const char *pcc_settings_exit_name(int which)
+{
+    switch (which) {
+    case PCC_EXIT_L3R3_TOUCHPAD: return "L3+R3+Touchpad";
+    case PCC_EXIT_L1R1_L3R3:     return "L1+R1+L3+R3";
+    default:                     return "L1+R1+Touchpad";
+    }
 }
 
 /* Trim trailing CR/LF/space/tab in place. */
@@ -151,6 +170,7 @@ int pcc_settings_load(PccSettings *s)
         else if (strcmp(k, "bitrate") == 0)    s->bitrate = atoi(v);
         else if (strcmp(k, "show_stats") == 0) s->show_stats = atoi(v) ? 1 : 0;
         else if (strcmp(k, "dualsense") == 0)  s->dualsense = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "exit_combo") == 0) s->exit_combo = atoi(v);
         else if (strcmp(k, "account_id") == 0) {
             snprintf(s->account_id, sizeof s->account_id, "%s", v);
         }
@@ -172,6 +192,9 @@ int pcc_settings_load(PccSettings *s)
     }
     if (s->bitrate < 0 || s->bitrate > 100000) {
         s->bitrate = 0;
+    }
+    if (s->exit_combo < 0 || s->exit_combo >= PCC_EXIT_COMBO_COUNT) {
+        s->exit_combo = PCC_EXIT_L1R1_TOUCHPAD;
     }
     if (!s->npsso[0]) {
         import_legacy_npsso(s);
@@ -195,6 +218,7 @@ int pcc_settings_save(const PccSettings *s)
     fprintf(f, "bitrate=%d\n",    s->bitrate);
     fprintf(f, "show_stats=%d\n", s->show_stats);
     fprintf(f, "dualsense=%d\n",  s->dualsense);
+    fprintf(f, "exit_combo=%d\n", s->exit_combo);
     fprintf(f, "account_id=%s\n", s->account_id);
     fprintf(f, "npsso=%s\n", s->npsso);
     fclose(f);
@@ -222,6 +246,7 @@ static const char *ROW_LABELS[PCC_SETTINGS_ROWS] = {
     "Bitrate",
     "Stream stats overlay",
     "Rumble + lightbar",
+    "Leave a stream (hold 1s)",
 };
 
 const char *pcc_settings_row_label(int i)
@@ -244,6 +269,7 @@ void pcc_settings_row_value(const PccSettings *s, int i, char *buf, int bufsz)
         break;
     case 4: snprintf(buf, bufsz, "%s", s->show_stats ? "on" : "off"); break;
     case 5: snprintf(buf, bufsz, "%s", s->dualsense ? "on" : "off"); break;
+    case 6: snprintf(buf, bufsz, "%s", pcc_settings_exit_name(s->exit_combo)); break;
     default: snprintf(buf, bufsz, " "); break;
     }
 }
@@ -331,6 +357,10 @@ void pcc_settings_cycle(PccSettings *s, int i, int dir, const PccLimits *lim)
         break;
     case 5:
         s->dualsense = !s->dualsense;
+        break;
+    case 6:
+        s->exit_combo = (s->exit_combo + dir + PCC_EXIT_COMBO_COUNT)
+                        % PCC_EXIT_COMBO_COUNT;
         break;
     default:
         break;
