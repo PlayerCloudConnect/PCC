@@ -38,7 +38,7 @@
 #include "pcc_steam.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.4.3"
+#define PCC_VERSION "1.4.4"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -1201,8 +1201,8 @@ int main(void)
             if (fSmall) {
                 SDL_Surface *note = pcc_ui_render(fSmall,
                     "Pair once per PC: Square shows a PIN to type into Steam > Settings > "
-                    "Remote Play > Pair Steam Link.  Streaming opens Big Picture, and decode "
-                    "is software, so 720p is the safer setting.");
+                    "Remote Play > Pair Steam Link.  Hold L1+R1+Touchpad to leave a stream. "
+                    "Decode is software, so 720p is the safer setting.");
                 if (note) {
                     pcc_ui_blit(s, note, x - 180, SCR_H - 170);
                     SDL_FreeSurface(note);

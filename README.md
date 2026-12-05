@@ -66,7 +66,7 @@ Three problems this solves, and why streaming is the right shape for each:
 
 Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
 consoles on the LAN, pairs with them, and streams live video + audio with full
-controller feedback. Current version: **1.4.3**.
+controller feedback. Current version: **1.4.4**.
 
 | Done | |
 |---|---|
@@ -81,7 +81,7 @@ controller feedback. Current version: **1.4.3**.
 | Settings | resolution, fps, codec, bitrate, stats overlay, pad feedback |
 | Capability limits | 1080p60 by default, offered only within what the display and host can do |
 | PS Plus cloud | catalogue + provisioning + stream, built but unproven (needs Premium) |
-| Steam Remote Play | discovery **works**; pairing and streaming built but unproven |
+| Steam Remote Play | **works** - discovery, pairing and streaming, all proven on the console |
 
 **Next, in order of payoff**
 
@@ -93,9 +93,9 @@ controller feedback. Current version: **1.4.3**.
    probe that establishes this is `tools/vdecprobe`.
 2. **Audio/video sync.** Frames are presented as they decode; there is no
    presentation clock yet.
-3. **Cloud backends.** PS Plus cloud streaming and Steam Remote Play are both
-   built - see below - but neither has carried a frame yet, so treat both as
-   unproven. Xbox Cloud Gaming remains unimplemented and the Cloud Services
+3. **Cloud backends.** Steam Remote Play works (see below). PS Plus cloud
+   streaming is built but has never run against a Premium account, so treat it
+   as unproven. Xbox Cloud Gaming remains unimplemented and the Cloud Services
    screen says so.
 4. **Store packaging polish** for the Prospero Homebrew Store release.
 
@@ -246,8 +246,13 @@ way, is set on the PC, and is given by the client on every connect; PCC prompts
 for that one if a host asks when streaming starts. The device identity a paired host remembers lives in `steam.dat` — delete
 it and every PC needs pairing again.
 
-**Status: discovery is proven on the console. Pairing and streaming are built
-and have never run.**
+Hold **L1 + R1 + Touchpad** for a second to leave a stream, as on the Remote
+Play path. One difference: those three buttons are not masked from the host
+here, because the pad travels as HID reports rather than through PCC's own
+ScePad read, so Steam sees them held too.
+
+**Status: working.** Discovery, pairing and streaming have all run on the
+console against a real PC.
 
 ## Privacy & credentials
 

@@ -10,10 +10,9 @@ fit: PCC already has somewhere to put encoded frames.
 
 ## Status
 
-**Discovery works.** The library cross-compiles for the PS5, runs on the
-console, and finds a Steam host on the LAN — but only when built from the
-`cnapolit/ihslib` `satelight` fork. Upstream finds nothing. Authorization
-(pairing) and streaming have not been tried yet.
+**It works.** Discovery, pairing and streaming have all run on the console
+against a real PC — but only when built from the `cnapolit/ihslib` `satelight`
+fork. Upstream finds nothing at all.
 
 | | |
 |---|---|
@@ -25,6 +24,8 @@ console, and finds a Steam host on the LAN — but only when built from the
 | On-console behaviour | client starts, threads run, UDP socket opens, broadcasts send |
 | Discovery (fork) | **works** — host found on the broadcast in under 8 seconds |
 | Discovery (upstream) | finds nothing on the same network, with the same Steam |
+| Pairing | **works** — the fork's key exchange is accepted by current Steam |
+| Streaming | **works** — picture on the TV through PCC's existing decoder |
 
 ## Building it
 
@@ -130,11 +131,36 @@ console.
 Found on the broadcast, so `IHS_ClientDiscoverAddress()` was not needed — it
 stays in the probe as a fallback for a host a broadcast does not reach.
 
+## Two things that cost a build each
+
+**ihslib keeps the address of a callback struct, it does not copy it.** It
+reaches them through `client->callbacks.discovery->discovered`. Registering a
+struct that lives on the stack of the function doing the registering leaves the
+library holding a pointer into a dead frame, and the crash arrives later, in
+the callback — which is why pressing R1 closed PCC. They live in `PccSteam`
+now. `tools/steamprobe` had the same bug and got away with it, because its
+structs were locals in `main()`: the probe proved the protocol and could not
+have caught this.
+
+**The pairing code travels device to PC, not the other way.** That is why
+`IHS_ClientAuthorizationRequest` takes the PIN: the client supplies it and it
+becomes the shared secret of the key exchange. The user types it into Steam
+under Settings → Remote Play → **Pair Steam Link**. Steam's *other* code — the
+security or connect code — goes the opposite way, is set on the PC, and the
+client gives it on every connect; that is the one `pcc_steam_request` handles
+being asked for.
+
+A failed audio start used to end the session, which is worth avoiding: an
+audio codec that is not Opus, or a device that will not open, now leaves the
+stream running silently rather than tearing it down.
+
 ## Next
 
-1. Authorization: `IHS_ClientAuthorizationRequest(client, host, pin)` with a
-   PIN typed on screen. This is where the fork's key exchange gets tested, and
-   it is the last unknown before the streaming path.
-2. Then `src/pcc_steam.c` and a Steam screen, wiring the table above. The
-   fork's `gameId` on a streaming request is how a specific game gets launched
-   rather than streaming the host as it is.
+1. Masking the exit combo from the host. L1+R1+Touchpad leaves a stream, but
+   unlike the Remote Play path those presses also reach Steam, because the pad
+   goes up as HID reports rather than through PCC's own ScePad read.
+2. `IHS_HIDProviderSDLCreateUnmanaged()` with PCC's existing joystick, instead
+   of the managed provider that opens its own. That is the tidier arrangement
+   and would make the point above straightforward.
+3. The fork's `gameId` on a streaming request: launch a specific game rather
+   than streaming the host as it is, which needs a game list to pick from.
