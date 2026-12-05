@@ -27,4 +27,9 @@ SDL_Surface *pcc_img_fetch(const char *url, int w, int h);
 /* The same from bytes already in hand, for anything that has its own cache. */
 SDL_Surface *pcc_img_decode(const void *data, size_t len, int w, int h);
 
+/* And from a file PCC ships: the home background, the tile icons. Pass w or h
+ * as 0 to keep the file's own size. Blocking, but these are local reads done
+ * once at startup rather than per frame. */
+SDL_Surface *pcc_img_load(const char *path, int w, int h);
+
 #endif /* PCC_IMG_H */

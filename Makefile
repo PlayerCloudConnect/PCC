@@ -173,6 +173,12 @@ package: $(ELF)
 # libchiaki is, and a binary handed to someone without its terms and
 # without a pointer to the source is not a distribution they can do
 # anything with - or one that complies.
+# The home screen's room and its rail icons. Without them PCC falls back
+# to the plain menu rather than drawing a blank screen, but they are
+# part of the app and belong in the package.
+	cp assets/home-bg.jpg $(DIST)/home-bg.jpg
+	mkdir -p $(DIST)/icons
+	cp assets/icons/*.png $(DIST)/icons/
 	cp LICENSE $(DIST)/LICENSE
 	cp THIRD-PARTY.md $(DIST)/THIRD-PARTY.md
 	@echo "packaged -> $(DIST)/ (copy to PS5 /data/homebrew/PCC/)"

@@ -100,6 +100,54 @@ SDL_Surface *pcc_img_decode(const void *data, size_t len, int w, int h)
     return out;
 }
 
+SDL_Surface *pcc_img_load(const char *path, int w, int h)
+{
+    if (!path || !path[0]) {
+        return NULL;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        printf("[PCC] img: cannot open %s\n", path);
+        return NULL;
+    }
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len <= 0 || len > IMG_MAX_BYTES) {
+        fclose(f);
+        printf("[PCC] img: %s is %ld bytes, refusing\n", path, len);
+        return NULL;
+    }
+    unsigned char *buf = malloc((size_t)len);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t got = fread(buf, 1, (size_t)len, f);
+    fclose(f);
+    if (got != (size_t)len) {
+        free(buf);
+        return NULL;
+    }
+
+    /* w or h of 0 means "whatever the file is", which needs the header read
+     * before a target size can be chosen. */
+    if (w <= 0 || h <= 0) {
+        int sw = 0, sh = 0, ch = 0;
+        if (stbi_info_from_memory(buf, (int)len, &sw, &sh, &ch) && sw > 0) {
+            w = sw;
+            h = sh;
+        } else {
+            free(buf);
+            return NULL;
+        }
+    }
+
+    SDL_Surface *s = pcc_img_decode(buf, (size_t)len, w, h);
+    free(buf);
+    return s;
+}
+
 SDL_Surface *pcc_img_fetch(const char *url, int w, int h)
 {
     if (!url || !url[0]) {

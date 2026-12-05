@@ -33,6 +33,7 @@
 #include "pcc_session.h"
 #include "pcc_secret.h"
 #include "pcc_settings.h"
+#include "pcc_home.h"
 #include "pcc_hosts.h"
 #include "pcc_caps.h"
 #include "pcc_cloud.h"
@@ -43,7 +44,7 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.9.2"
+#define PCC_VERSION "1.10.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -363,6 +364,58 @@ static void cloud_progress(const char *message, void *user)
     CloudUiCtx *c = user;
     pcc_ui_busy(c->win, c->titleTx, c->font, message);
     pcc_notify(message);
+}
+
+/* The sticks, for the menus. The pad's axes are read directly rather than
+ * waited on as events, because an axis that is held still produces no events
+ * at all - a stick pushed and kept there has to keep scrolling.
+ *
+ * SDLA_LY and SDLA_RY are the two vertical axes; the ps5 SDL driver reports
+ * 0..3 as LX, LY, RX, RY. The left stick moves the rail like the d-pad; the
+ * right stick only scrolls it, which is what the owner asked for and also what a
+ * second stick is good for - a thumb resting there should never commit to
+ * anything. */
+#define STICK_LY   1
+#define STICK_RY   3
+#define STICK_ON   12000   /* past this counts as pushed */
+#define STICK_OFF   7000   /* below this it has returned to centre */
+#define STICK_FIRST  380   /* ms before a held stick repeats */
+#define STICK_REPEAT 110   /* ms between repeats after that */
+
+/* Returns -1, 0 or +1 for one step of movement, with its own repeat timing.
+ * Hysteresis between ON and OFF stops a stick resting near the threshold
+ * from stuttering. */
+static int stick_step(SDL_Joystick *pad, int axis, int *held, Uint32 *next_at)
+{
+    if (!pad) {
+        return 0;
+    }
+    int v = SDL_JoystickGetAxis(pad, axis);
+    int dir = 0;
+    if (v > STICK_ON) {
+        dir = 1;
+    } else if (v < -STICK_ON) {
+        dir = -1;
+    }
+
+    if (dir == 0) {
+        if (v < STICK_OFF && v > -STICK_OFF) {
+            *held = 0;   /* centred: the next push fires at once */
+        }
+        return 0;
+    }
+
+    Uint32 now = SDL_GetTicks();
+    if (*held != dir) {
+        *held = dir;
+        *next_at = now + STICK_FIRST;
+        return dir;
+    }
+    if (SDL_TICKS_PASSED(now, *next_at)) {
+        *next_at = now + STICK_REPEAT;
+        return dir;
+    }
+    return 0;
 }
 
 /* The game grid: five across, two rows on screen at a time. A tile is
@@ -746,6 +799,28 @@ int main(void)
     int sel = 0;
     int running = 1;
     int view = VIEW_MENU;
+
+    /* The home screen's room and rail. A missing asset is not fatal: `ok`
+     * stays 0 and the plain menu is drawn instead. */
+    static PccHome home;
+    int have_home = (pcc_home_init(&home) == 0);
+
+    /* What each rail item is. The state line is filled in each frame from
+     * what PCC actually knows, which is the whole point of the layout. */
+    PccHomeItem hitems[PCC_HOME_ITEMS] = {
+        { "Remote Play",    "Stream from a PlayStation you own, over the network.", "", PCC_HOME_NONE },
+        { "Paired devices", "Consoles and PCs this console holds pairing keys for.", "", PCC_HOME_NONE },
+        { "Cloud services", "PlayStation Plus cloud streaming.",                     "", PCC_HOME_NONE },
+        { "Steam",          "Stream a PC running Steam, over the network.",          "", PCC_HOME_NONE },
+        { "Xbox Cloud",     "Game Pass cloud streaming, straight from Microsoft.",   "", PCC_HOME_NONE },
+        { "Settings",       "Stream quality, the exit combo, credentials.",          "", PCC_HOME_NONE },
+        { "Signing in",     "What each backend needs, and where to get it.",         "", PCC_HOME_NONE },
+        { "About",          "What PCC is, and what it is built from.",               "", PCC_HOME_NONE },
+        { "Exit",           "Close PCC and go back to the loader.",                  "", PCC_HOME_NONE },
+    };
+
+    int stick_l_held = 0, stick_r_held = 0;
+    Uint32 stick_l_at = 0, stick_r_at = 0;
     /* Static, not automatic: the catalogue inside it is nearly 3 MB and
      * main()'s frame is not the place for that. */
     static XboxView xv;
@@ -1294,6 +1369,18 @@ int main(void)
             }
         }
 
+        /* The sticks. Both move the rail on the home screen; elsewhere the
+         * left one stands in for the d-pad so lists are navigable either
+         * way. Polled rather than evented, because a held stick is silent. */
+        if (view == VIEW_MENU) {
+            int sl = stick_step(pad, STICK_LY, &stick_l_held, &stick_l_at);
+            int sr = stick_step(pad, STICK_RY, &stick_r_held, &stick_r_at);
+            int step = sl ? sl : sr;
+            if (step) {
+                sel = (sel + step + NITEMS) % NITEMS;
+            }
+        }
+
         if (!running) {
             break;
         }
@@ -1306,7 +1393,58 @@ int main(void)
         }
         pcc_ui_header(s, titleTx);
 
-        if (view == VIEW_MENU) {
+        if (view == VIEW_MENU && have_home) {
+            /* Live state, refreshed each frame. Cheap: these are snprintf
+             * into fixed buffers, and the text is only rasterised when the
+             * selection moves. */
+            snprintf(hitems[0].state, sizeof hitems[0].state, "%d paired host%s",
+                     store.count, store.count == 1 ? "" : "s");
+            hitems[0].dot = store.count ? PCC_HOME_READY : PCC_HOME_IDLE;
+
+            snprintf(hitems[1].state, sizeof hitems[1].state, "%d device%s",
+                     store.count, store.count == 1 ? "" : "s");
+            hitems[1].dot = store.count ? PCC_HOME_READY : PCC_HOME_IDLE;
+
+            if (!set.npsso[0]) {
+                snprintf(hitems[2].state, sizeof hitems[2].state,
+                         "No PSN token set");
+                hitems[2].dot = PCC_HOME_WARN;
+            } else {
+                snprintf(hitems[2].state, sizeof hitems[2].state,
+                         "PSN token set");
+                hitems[2].dot = PCC_HOME_READY;
+            }
+
+            snprintf(hitems[3].state, sizeof hitems[3].state, "%s",
+                     sv.started ? "Ready to scan" : "Not started");
+            hitems[3].dot = sv.started ? PCC_HOME_READY : PCC_HOME_IDLE;
+
+            if (xv.store_ready) {
+                snprintf(hitems[4].state, sizeof hitems[4].state,
+                         "Signed in - %d playable", xv.store.playable_count);
+                hitems[4].dot = PCC_HOME_READY;
+            } else if (xv.stored) {
+                snprintf(hitems[4].state, sizeof hitems[4].state,
+                         "Signed in - open to load your games");
+                hitems[4].dot = PCC_HOME_READY;
+            } else {
+                snprintf(hitems[4].state, sizeof hitems[4].state,
+                         "Not signed in");
+                hitems[4].dot = PCC_HOME_IDLE;
+            }
+
+            snprintf(hitems[5].state, sizeof hitems[5].state, "%dp%d  -  %s",
+                     set.res, set.fps, set.codec ? "H265" : "H264");
+            hitems[5].dot = PCC_HOME_NONE;
+
+            hitems[7].state[0] = '\0';
+            snprintf(hitems[7].state, sizeof hitems[7].state, "v%s",
+                     PCC_VERSION);
+            hitems[7].dot = PCC_HOME_NONE;
+
+            pcc_home_draw(&home, s, hitems, sel, fItem, fSmall, fSmall,
+                          chiaki_status);
+        } else if (view == VIEW_MENU) {
             for (int i = 0; i < NITEMS; i++) {
                 int y = y0 + i * (rowH + gap);
                 SDL_Rect row = { x, y, rowW, rowH };
@@ -1774,6 +1912,7 @@ int main(void)
     free_surfaces(sv.rows, PCC_STEAM_MAX_HOSTS);
     if (sv.result) SDL_FreeSurface(sv.result);
     if (sv.started) pcc_steam_fini(&sv.st);
+    pcc_home_fini(&home);
     /* A sign-in still polling cannot be interrupted - curl is inside a
      * blocking request - so it is detached rather than waited for, and the
      * mutex is left alive for it. The process is about to end anyway. */
