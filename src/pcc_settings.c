@@ -9,6 +9,7 @@
 #define SETTINGS_PATH PCC_DIR "/settings.cfg"
 #define LEGACY_ACCOUNT_PATH PCC_DIR "/account_id.txt"
 #define LEGACY_PIN_PATH     PCC_DIR "/pin.txt"
+#define LEGACY_NPSSO_PATH   PCC_DIR "/npsso.txt"
 
 void pcc_settings_defaults(PccSettings *s)
 {
@@ -60,15 +61,63 @@ void pcc_settings_sweep_legacy(const PccSettings *s)
      * PIN, so it goes unconditionally. */
     unlink(LEGACY_PIN_PATH);
 
-    if (access(LEGACY_ACCOUNT_PATH, F_OK) != 0) {
-        return;   /* already migrated: nothing to write, nothing to delete */
+    /* A side file still on disk whose value we now hold needs one write of
+     * settings.cfg to finish the job; pcc_settings_save() then removes it.
+     * A file whose value did NOT survive the import is left alone rather
+     * than deleted, since it would be the only copy. Once none are left the
+     * sweep writes nothing, so settings.cfg is not rewritten on every launch
+     * and hand edits to it survive. */
+    int pending = 0;
+    if (access(LEGACY_ACCOUNT_PATH, F_OK) == 0 && s->account_id[0]) {
+        pending = 1;
     }
-    /* account_id.txt may still be the only copy of the ID. Write it into
-     * settings.cfg first; pcc_settings_save() removes the side files once
-     * that has succeeded. If the ID did not survive the import, leave the
-     * file alone rather than destroy the only copy. */
-    if (s->account_id[0]) {
+    if (access(LEGACY_NPSSO_PATH, F_OK) == 0 && s->npsso[0]) {
+        pending = 1;
+    }
+    if (pending) {
         pcc_settings_save(s);
+    }
+}
+
+/* Take the NPSSO from a file dropped on the console, so it does not have to
+ * be typed into an on-screen grid 64 characters at a time. Accepts either
+ * the bare token or the whole JSON body that
+ * https://ca.account.sony.com/api/v1/ssocookie answers with, since that is
+ * what a browser puts on screen:  {"npsso":"<token>"}
+ *
+ * Consumed like the other side files: once it is in settings.cfg the file is
+ * deleted, so the token exists in one place only. */
+static void import_legacy_npsso(PccSettings *s)
+{
+    FILE *f = fopen(LEGACY_NPSSO_PATH, "r");
+    if (!f) {
+        return;
+    }
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+
+    const char *tok = buf;
+    char *key = strstr(buf, "npsso");
+    if (key) {
+        /* JSON form: step past the key, its colon and the opening quote. */
+        char *colon = strchr(key, ':');
+        char *open = colon ? strchr(colon, '"') : NULL;
+        if (open) {
+            char *close = strchr(open + 1, '"');
+            if (close) {
+                *close = '\0';
+                tok = open + 1;
+            }
+        }
+    }
+
+    char line[sizeof s->npsso];
+    snprintf(line, sizeof line, "%s", tok);
+    rtrim(line);
+    if (line[0]) {
+        snprintf(s->npsso, sizeof s->npsso, "%s", line);
     }
 }
 
@@ -79,6 +128,7 @@ int pcc_settings_load(PccSettings *s)
     FILE *f = fopen(SETTINGS_PATH, "r");
     if (!f) {
         import_legacy_account(s);
+        import_legacy_npsso(s);
         return -1;
     }
     char line[160];
@@ -123,6 +173,9 @@ int pcc_settings_load(PccSettings *s)
     if (s->bitrate < 0 || s->bitrate > 100000) {
         s->bitrate = 0;
     }
+    if (!s->npsso[0]) {
+        import_legacy_npsso(s);
+    }
     if (!s->account_id[0]) {
         import_legacy_account(s);
     }
@@ -145,11 +198,18 @@ int pcc_settings_save(const PccSettings *s)
     fprintf(f, "account_id=%s\n", s->account_id);
     fprintf(f, "npsso=%s\n", s->npsso);
     fclose(f);
-    /* settings.cfg now holds everything the pre-1.1 side files did. Drop them:
-     * account_id.txt would be a second copy of the ID, and pin.txt is a spent
-     * Link Device PIN that nothing reads any more. */
-    unlink(LEGACY_ACCOUNT_PATH);
+    /* settings.cfg now holds what the side files carried, so drop them - a
+     * credential should exist in one place only. Each is removed only if its
+     * value is actually in hand: deleting a file whose value did not survive
+     * the import would destroy the only copy. pin.txt is the exception; it is
+     * a spent Link Device PIN that nothing has read since 1.0. */
     unlink(LEGACY_PIN_PATH);
+    if (s->account_id[0]) {
+        unlink(LEGACY_ACCOUNT_PATH);
+    }
+    if (s->npsso[0]) {
+        unlink(LEGACY_NPSSO_PATH);
+    }
     return 0;
 }
 

@@ -66,12 +66,12 @@ Three problems this solves, and why streaming is the right shape for each:
 
 Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
 consoles on the LAN, pairs with them, and streams live video + audio with full
-controller feedback. Current version: **1.3.0**.
+controller feedback. Current version: **1.3.1**.
 
 | Done | |
 |---|---|
 | Toolchain + skeleton | SDK build → ELF → on-console launch via websrv |
-| UI | menu, host list, settings, about, on-screen character entry |
+| UI | menu, host list, settings, signing-in help, about, on-screen entry |
 | Discovery | PS4 + PS5 SRCH broadcast, console name / IP / state / running app |
 | Pairing | Link Device PIN typed on screen; several consoles remembered |
 | Unpairing | Paired Devices screen; works for consoles that are offline too |
@@ -167,11 +167,17 @@ In the stream:
 | L1 + R1 + Touchpad | leave the stream |
 | L1 + R1 + Options | PS button (host home screen) |
 
+The **Signing in** screen on the main menu says what each backend needs — the
+Remote Play PIN, where the NPSSO comes from and how long it lasts, and, for
+Steam Remote Play and Xbox Cloud Gaming, what they *would* need if they
+existed. Neither does.
+
 Files PCC keeps in `/data/homebrew/PCC/`: `settings.cfg` (plain text,
-hand-editable) and `hosts.dat` (pairing records). The pre-1.1 side files
-(`registered.dat`, `account_id.txt`, `pin.txt`) are imported on first run and
-then deleted, so a credential lives in one place only and unpairing really
-removes it.
+hand-editable) and `hosts.dat` (pairing records). Side files (`registered.dat`, `account_id.txt`, `pin.txt`, and `npsso.txt`
+if you use it) are imported on first run and then deleted, so a credential
+lives in one place only and unpairing really removes it. A file whose value
+did not survive the import is left alone rather than deleted, since it would
+be the only copy.
 
 ## PlayStation Plus cloud streaming
 
@@ -191,9 +197,14 @@ and input path unchanged - `pcc_session_stream_cloud()` and
 stream came from.
 
 To use it you need a **PS Plus Premium** plan (it is also region-limited) and an
-**NPSSO**: a PlayStation sign-in token you obtain in a browser and type into
-Settings. Then Cloud Services → **R1** to load your games, **Cross** to play
-one. Titles that report as not streamable are left out of the list, since
+**NPSSO**: a PlayStation sign-in token you obtain in a browser. Sign in to
+PlayStation, open `https://ca.account.sony.com/api/v1/ssocookie`, and either
+type the token into Settings or save the whole response to
+`/data/homebrew/PCC/npsso.txt` on the console — PCC reads it on the next
+launch, copies it into `settings.cfg` and deletes the file, so a 64-character
+token need not be typed on a D-pad grid. The importer takes either the bare
+token or the `{"npsso":"..."}` body the browser shows. Then Cloud Services →
+**R1** to load your games, **Cross** to play one. Titles that report as not streamable are left out of the list, since
 ownership and cloud availability are independent.
 
 Both calls block on the network, so they repaint a progress message while they

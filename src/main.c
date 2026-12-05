@@ -37,7 +37,7 @@
 #include "pcc_cloud.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.3.0"
+#define PCC_VERSION "1.3.1"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -79,12 +79,14 @@ static void pcc_notify(const char *msg)
 #define VIEW_CLOUD    3
 #define VIEW_ABOUT    4
 #define VIEW_PAIRED   5
+#define VIEW_HELP     6
 
 static const char *MENU[] = {
     "Remote Play",
     "Paired Devices",
     "Cloud Services",
     "Settings",
+    "Signing in",
     "About",
     "Exit",
 };
@@ -109,8 +111,44 @@ static const char *CLOUD_TEXT[] = {
     "Xbox Cloud Gaming                          not implemented",
     "",
     "R1: load my games   Square: reload   Circle: back",
+    "",
+    "Not sure where to get a token? See Signing in on the main menu.",
 };
 #define NCLOUD ((int)(sizeof(CLOUD_TEXT) / sizeof(CLOUD_TEXT[0])))
+
+/* What each backend wants from the user, in one place, because "where do I get
+ * a token" is the question this app cannot answer for them. Honest about the
+ * two backends that do not exist: saying what they WOULD need is more use than
+ * silence. */
+static const char *HELP_TEXT[] = {
+    "Signing in - what each backend needs",
+    "",
+    "PlayStation Remote Play (works now).  No token. On the console you want to",
+    "stream from: Settings > System > Remote Play > Link Device shows an 8-digit",
+    "PIN. In PCC: Remote Play > pick it > Square, then type the PIN. Pairing also",
+    "asks once for your PSN Account ID, the short base64 string from your profile.",
+    "",
+    "PlayStation Plus cloud (built, not yet proven).  Needs a PS Plus Premium",
+    "plan - which is region-limited - and an NPSSO sign-in token. Sign in to",
+    "PlayStation in a web browser, then open:",
+    "",
+    "      https://ca.account.sony.com/api/v1/ssocookie",
+    "",
+    "It answers {\"npsso\":\"...\"}.  Type that into Settings, or save the whole",
+    "response to /data/homebrew/PCC/npsso.txt on this console - PCC reads it on",
+    "the next launch, copies it into settings.cfg and deletes the file. Tokens",
+    "lapse after roughly two months; redo it when cloud streaming stops working.",
+    "Treat it like a password: it can act as your account until it expires.",
+    "",
+    "Steam Remote Play (not implemented).  Would need no token - Steam Link pairs",
+    "with a PC running Steam using a PIN shown on the PC.",
+    "",
+    "Xbox Cloud Gaming (not implemented).  Would need a Microsoft account sign-in",
+    "and a Game Pass Ultimate plan.",
+    "",
+    "Circle: back",
+};
+#define NHELP ((int)(sizeof(HELP_TEXT) / sizeof(HELP_TEXT[0])))
 
 static const char *ABOUT_TEXT[] = {
     "PCC - Player Cloud Connect   v" PCC_VERSION,
@@ -409,11 +447,13 @@ int main(void)
     SDL_Surface *setLabelTx[SET_ROWS];
     SDL_Surface *setValueTx[SET_ROWS];
     SDL_Surface *cloudTx[NCLOUD];
+    SDL_Surface *helpTx[NHELP];
     SDL_Surface *aboutTx[NABOUT];
     memset(labelTx, 0, sizeof labelTx);
     memset(setLabelTx, 0, sizeof setLabelTx);
     memset(setValueTx, 0, sizeof setValueTx);
     memset(cloudTx, 0, sizeof cloudTx);
+    memset(helpTx, 0, sizeof helpTx);
     memset(aboutTx, 0, sizeof aboutTx);
 
     if (TTF_Init() == 0) {
@@ -434,6 +474,9 @@ int main(void)
         if (fSmall) {
             for (int i = 0; i < NCLOUD; i++) {
                 cloudTx[i] = pcc_ui_render(fSmall, CLOUD_TEXT[i]);
+            }
+            for (int i = 0; i < NHELP; i++) {
+                helpTx[i] = pcc_ui_render(fSmall, HELP_TEXT[i]);
             }
             for (int i = 0; i < NABOUT; i++) {
                 aboutTx[i] = pcc_ui_render(fSmall, ABOUT_TEXT[i]);
@@ -461,7 +504,7 @@ int main(void)
     Uint32 accent = SDL_MapRGB(s->format, 0xc8, 0x1b, 0xd8);
     Uint32 white  = SDL_MapRGB(s->format, 0xff, 0xff, 0xff);
 
-    const int rowW = 900, rowH = 100, gap = 16;
+    const int rowW = 900, rowH = 88, gap = 12;
     const int x = (SCR_W - rowW) / 2;
     const int y0 = 230;
 
@@ -526,6 +569,8 @@ int main(void)
                         settings_build_rows(&set, fItem, setLabelTx, setValueTx);
                         view = VIEW_SETTINGS;
                     } else if (sel == 4) {
+                        view = VIEW_HELP;
+                    } else if (sel == 5) {
                         view = VIEW_ABOUT;
                     } else if (sel == NITEMS - 1) {
                         running = 0;
@@ -975,6 +1020,13 @@ int main(void)
                 }
             }
             pcc_ui_blit(s, cv.result, x - 180, SCR_H - 140);
+        } else if (view == VIEW_HELP) {
+            /* Tighter leading than the other text screens: this one is long,
+             * and splitting it over two pages would bury the thing people came
+             * looking for. */
+            for (int i = 0; i < NHELP; i++) {
+                pcc_ui_blit(s, helpTx[i], 200, 170 + i * 34);
+            }
         } else if (view == VIEW_ABOUT) {
             for (int i = 0; i < NABOUT; i++) {
                 pcc_ui_blit(s, aboutTx[i], 200, 200 + i * 46);
@@ -995,6 +1047,7 @@ int main(void)
     free_surfaces(setLabelTx, SET_ROWS);
     free_surfaces(setValueTx, SET_ROWS);
     free_surfaces(cloudTx, NCLOUD);
+    free_surfaces(helpTx, NHELP);
     free_surfaces(aboutTx, NABOUT);
     host_view_clear(&hv);
     if (hv.result) SDL_FreeSurface(hv.result);
