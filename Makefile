@@ -169,6 +169,12 @@ package: $(ELF)
 # expecting one at a path that does not exist there, so verification fails
 # outright without this.
 	cp assets/ca-bundle.crt $(DIST)/ca-bundle.crt
+# The licence travels with the binary. PCC is AGPL-3.0 because
+# libchiaki is, and a binary handed to someone without its terms and
+# without a pointer to the source is not a distribution they can do
+# anything with - or one that complies.
+	cp LICENSE $(DIST)/LICENSE
+	cp THIRD-PARTY.md $(DIST)/THIRD-PARTY.md
 	@echo "packaged -> $(DIST)/ (copy to PS5 /data/homebrew/PCC/)"
 
 # Distributable zip for manual install / a homebrew-store release asset. Contains
