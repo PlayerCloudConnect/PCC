@@ -40,6 +40,17 @@ int  pcc_hosts_find(const PccHostStore *st, const PccHost *h);
  * the store is full. */
 int  pcc_hosts_put(PccHostStore *st, const ChiakiRegisteredHost *rh, int is_ps5);
 
+/* Forget the entry at `i`, closing the gap and wiping the vacated slot so its
+ * keys don't linger in memory. Returns 0, or -1 if `i` is out of range. The
+ * caller is responsible for saving. */
+int  pcc_hosts_remove(PccHostStore *st, int i);
+
+/* The console's nickname, NUL-terminated (the stored field need not be). */
+void pcc_hosts_name(const PccHostEntry *e, char *out, int outsz);
+
+/* One display line for a stored entry: nickname, console type, MAC. */
+void pcc_hosts_label(const PccHostEntry *e, char *out, int outsz);
+
 /* Wake credential for a registered host: its regist key read as hex. */
 uint64_t pcc_hosts_credential(const PccHostEntry *e);
 

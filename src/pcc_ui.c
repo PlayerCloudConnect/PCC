@@ -187,3 +187,60 @@ int pcc_ui_entry(SDL_Window *win, TTF_Font *f, SDL_Surface *titleTx,
     }
     return 0;
 }
+
+int pcc_ui_confirm(SDL_Window *win, TTF_Font *f, SDL_Surface *titleTx,
+                   const char *question, const char *detail)
+{
+    SDL_Surface *q    = pcc_ui_render(f, question);
+    SDL_Surface *d    = detail ? pcc_ui_render(f, detail) : NULL;
+    SDL_Surface *hint = pcc_ui_render(f, "Cross: yes   Circle: no");
+    int answer = -1;
+
+    /* Drain the press that opened us so it can't answer the question. */
+    SDL_PumpEvents();
+    SDL_FlushEvent(SDL_JOYBUTTONDOWN);
+
+    while (answer < 0) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) {
+                answer = 0;
+            } else if (e.type == SDL_JOYBUTTONDOWN) {
+                if (e.jbutton.button == B_CROSS) {
+                    answer = 1;
+                } else if (e.jbutton.button == B_CIRCLE) {
+                    answer = 0;
+                }
+            }
+        }
+        if (answer >= 0) {
+            break;
+        }
+
+        SDL_Surface *s = SDL_GetWindowSurface(win);
+        if (!s) {
+            answer = 0;
+            break;
+        }
+        Uint32 boxCol = SDL_MapRGB(s->format, 0x16, 0x1b, 0x26);
+        Uint32 accent = SDL_MapRGB(s->format, 0xc8, 0x1b, 0xd8);
+
+        pcc_ui_header(s, titleTx);
+        SDL_Rect box = { (PCC_SCR_W - 1200) / 2, 380, 1200, 300 };
+        SDL_FillRect(s, &box, boxCol);
+        SDL_Rect bl = { box.x, box.y + box.h - 6, box.w, 6 };
+        SDL_FillRect(s, &bl, accent);
+
+        pcc_ui_blit(s, q, (PCC_SCR_W - (q ? q->w : 0)) / 2, box.y + 60);
+        pcc_ui_blit(s, d, (PCC_SCR_W - (d ? d->w : 0)) / 2, box.y + 130);
+        pcc_ui_blit(s, hint, (PCC_SCR_W - (hint ? hint->w : 0)) / 2, box.y + 215);
+
+        SDL_UpdateWindowSurface(win);
+        SDL_Delay(16);
+    }
+
+    if (q) SDL_FreeSurface(q);
+    if (d) SDL_FreeSurface(d);
+    if (hint) SDL_FreeSurface(hint);
+    return answer == 1;
+}

@@ -38,4 +38,10 @@ int pcc_ui_entry(SDL_Window *win, TTF_Font *f, SDL_Surface *titleTx,
                  const char *title, const char *charset, int maxlen,
                  char *out, int outsz);
 
+/* Yes/no prompt for something that cannot be undone. `detail` (may be NULL)
+ * is a second line saying what the action does. Cross confirms, Circle or a
+ * quit event declines. Returns 1 only when confirmed. Blocks. */
+int pcc_ui_confirm(SDL_Window *win, TTF_Font *f, SDL_Surface *titleTx,
+                   const char *question, const char *detail);
+
 #endif /* PCC_UI_H */

@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include "pcc_settings.h"   /* PCC_DIR */
 
@@ -78,6 +79,12 @@ int pcc_hosts_save(const PccHostStore *st)
         ok = (fwrite(&st->e[i], sizeof st->e[i], 1, f) == 1);
     }
     fclose(f);
+    if (ok) {
+        /* hosts.dat is now authoritative. Drop the pre-registry file rather
+         * than leave a second copy of the pairing keys on the console — it
+         * would also resurrect a console the user has just unpaired. */
+        unlink(LEGACY_REG_PATH);
+    }
     return ok ? 0 : -1;
 }
 
@@ -134,6 +141,39 @@ int pcc_hosts_put(PccHostStore *st, const ChiakiRegisteredHost *rh, int is_ps5)
     st->e[at].rh = *rh;
     st->e[at].is_ps5 = is_ps5 ? 1 : 0;
     return at;
+}
+
+int pcc_hosts_remove(PccHostStore *st, int i)
+{
+    if (i < 0 || i >= st->count) {
+        return -1;
+    }
+    for (int j = i; j < st->count - 1; j++) {
+        st->e[j] = st->e[j + 1];
+    }
+    st->count--;
+    /* The tail slot still holds a copy of the keys; clear it. */
+    memset(&st->e[st->count], 0, sizeof st->e[st->count]);
+    return 0;
+}
+
+void pcc_hosts_name(const PccHostEntry *e, char *out, int outsz)
+{
+    /* server_nickname is a fixed field and need not be NUL-terminated. */
+    char nick[sizeof e->rh.server_nickname + 1];
+    memcpy(nick, e->rh.server_nickname, sizeof e->rh.server_nickname);
+    nick[sizeof e->rh.server_nickname] = '\0';
+    snprintf(out, outsz, "%s", nick[0] ? nick : "(unnamed console)");
+}
+
+void pcc_hosts_label(const PccHostEntry *e, char *out, int outsz)
+{
+    char nick[sizeof e->rh.server_nickname + 2];
+    pcc_hosts_name(e, nick, sizeof nick);
+    const uint8_t *m = e->rh.server_mac;
+    snprintf(out, outsz, "%s   %s   %02x:%02x:%02x:%02x:%02x:%02x",
+             nick, e->is_ps5 ? "PS5" : "PS4",
+             m[0], m[1], m[2], m[3], m[4], m[5]);
 }
 
 uint64_t pcc_hosts_credential(const PccHostEntry *e)

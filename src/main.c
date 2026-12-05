@@ -5,8 +5,9 @@
  * streaming; text rendered with SDL2_ttf + freetype.
  *
  * Screens: main menu, Remote Play host list (scan / register / wake / stream),
- * Settings (stream profile + PSN Account ID, persisted to settings.cfg),
- * Cloud Services (status of the planned backends) and About.
+ * Paired Devices (the saved pairings, and unpairing), Settings (stream profile
+ * + PSN Account ID, persisted to settings.cfg), Cloud Services (status of the
+ * planned backends) and About.
  *
  * Menu button indices (SDL ps5 joystick btn_map):
  *   b0 Cross, b1 Circle, b2 Square, b3 Triangle, b9 L1, b10 R1,
@@ -31,7 +32,7 @@
 #include "pcc_hosts.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.1.0"
+#define PCC_VERSION "1.1.1"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -72,9 +73,11 @@ static void pcc_notify(const char *msg)
 #define VIEW_SETTINGS 2
 #define VIEW_CLOUD    3
 #define VIEW_ABOUT    4
+#define VIEW_PAIRED   5
 
 static const char *MENU[] = {
     "Remote Play",
+    "Paired Devices",
     "Cloud Services",
     "Settings",
     "About",
@@ -202,6 +205,30 @@ static void host_view_scan(HostView *hv, ChiakiLog *log, const PccHostStore *sto
     char m[96];
     snprintf(m, sizeof m, "PCC: found %d console(s)", hv->n);
     pcc_notify(m);
+}
+
+/* ----- paired devices --------------------------------------------------- */
+
+/* The host list can only offer what answered discovery, so a console that is
+ * off, moved or sold can never be unpaired from there. This screen works from
+ * hosts.dat instead, so every saved pairing can be removed. */
+typedef struct paired_view {
+    int sel;
+    SDL_Surface *rows[PCC_HOSTS_MAX];
+    SDL_Surface *result;
+} PairedView;
+
+static void paired_view_build(PairedView *pv, const PccHostStore *store, TTF_Font *f)
+{
+    free_surfaces(pv->rows, PCC_HOSTS_MAX);
+    for (int i = 0; i < store->count && i < PCC_HOSTS_MAX; i++) {
+        char line[200];
+        pcc_hosts_label(&store->e[i], line, sizeof line);
+        pv->rows[i] = pcc_ui_render(f, line);
+    }
+    if (pv->sel >= store->count) {
+        pv->sel = store->count > 0 ? store->count - 1 : 0;
+    }
 }
 
 /* ----- settings screen -------------------------------------------------- */
@@ -333,7 +360,7 @@ int main(void)
     Uint32 accent = SDL_MapRGB(s->format, 0xc8, 0x1b, 0xd8);
     Uint32 white  = SDL_MapRGB(s->format, 0xff, 0xff, 0xff);
 
-    const int rowW = 900, rowH = 110, gap = 24;
+    const int rowW = 900, rowH = 100, gap = 16;
     const int x = (SCR_W - rowW) / 2;
     const int y0 = 230;
 
@@ -345,6 +372,9 @@ int main(void)
 
     HostView hv;
     memset(&hv, 0, sizeof hv);
+
+    PairedView pv;
+    memset(&pv, 0, sizeof pv);
 
     while (running) {
         SDL_Event e;
@@ -378,12 +408,20 @@ int main(void)
                         }
                         view = VIEW_HOSTS;
                     } else if (sel == 1) {
-                        view = VIEW_CLOUD;
+                        pv.sel = 0;
+                        paired_view_build(&pv, &store, fItem);
+                        if (pv.result) {
+                            SDL_FreeSurface(pv.result);
+                            pv.result = NULL;
+                        }
+                        view = VIEW_PAIRED;
                     } else if (sel == 2) {
+                        view = VIEW_CLOUD;
+                    } else if (sel == 3) {
                         setSel = 0;
                         settings_build_rows(&set, fItem, setLabelTx, setValueTx);
                         view = VIEW_SETTINGS;
-                    } else if (sel == 3) {
+                    } else if (sel == 4) {
                         view = VIEW_ABOUT;
                     } else if (sel == NITEMS - 1) {
                         running = 0;
@@ -493,6 +531,50 @@ int main(void)
                 continue;
             }
 
+            /* ---- paired devices ---- */
+            if (view == VIEW_PAIRED) {
+                if (b == BTN_DPUP && store.count > 0) {
+                    pv.sel = (pv.sel - 1 + store.count) % store.count;
+                } else if (b == BTN_DPDOWN && store.count > 0) {
+                    pv.sel = (pv.sel + 1) % store.count;
+                } else if (b == BTN_SQUARE && store.count > 0) {
+                    char name[64];
+                    pcc_hosts_name(&store.e[pv.sel], name, sizeof name);
+                    char q[160], st[200];
+                    snprintf(q, sizeof q, "Unpair '%s'?", name);
+                    if (pcc_ui_confirm(win, fItem, titleTx, q,
+                            "PCC deletes its keys for this console. To use it again you"
+                            " need a new Link Device PIN.")) {
+                        pcc_hosts_remove(&store, pv.sel);
+                        if (pcc_hosts_save(&store) != 0) {
+                            snprintf(st, sizeof st,
+                                     "Unpaired '%s', but hosts.dat could not be written", name);
+                        } else {
+                            snprintf(st, sizeof st, "Unpaired '%s'   %d saved now", name,
+                                     store.count);
+                        }
+                        paired_view_build(&pv, &store, fItem);
+                        /* The host list shows paired/not paired per console. */
+                        host_view_build_rows(&hv, &store, fItem);
+                    } else {
+                        snprintf(st, sizeof st, "Kept '%s'", name);
+                    }
+                    if (pv.result) {
+                        SDL_FreeSurface(pv.result);
+                    }
+                    pv.result = pcc_ui_render(fItem, st);
+                    pcc_notify(st);
+                } else if (b == BTN_CIRCLE) {
+                    free_surfaces(pv.rows, PCC_HOSTS_MAX);
+                    if (pv.result) {
+                        SDL_FreeSurface(pv.result);
+                        pv.result = NULL;
+                    }
+                    view = VIEW_MENU;
+                }
+                continue;
+            }
+
             /* ---- settings ---- */
             if (view == VIEW_SETTINGS) {
                 if (b == BTN_DPUP) {
@@ -594,6 +676,34 @@ int main(void)
                 }
             }
             pcc_ui_blit(s, hv.result, x - 180, SCR_H - 140);
+        } else if (view == VIEW_PAIRED) {
+            SDL_Surface *hdr = pcc_ui_render(fItem, store.count > 0
+                ? "Consoles PCC has pairing keys for   Square: unpair   Circle: back"
+                : "No paired consoles. Pair one from Remote Play.   Circle: back");
+            if (hdr) {
+                pcc_ui_blit(s, hdr, x - 180, y0 - 40);
+                SDL_FreeSurface(hdr);
+            }
+            for (int i = 0; i < store.count && i < PCC_HOSTS_MAX; i++) {
+                int y = y0 + 60 + i * 70;
+                if (i == pv.sel) {
+                    SDL_Rect hiRow = { x - 192, y - 6, rowW + 384, 60 };
+                    SDL_FillRect(s, &hiRow, rowSel);
+                }
+                SDL_Rect marker = { x - 208, y, 14, 48 };
+                SDL_FillRect(s, &marker, accent);
+                pcc_ui_blit(s, pv.rows[i], x - 180, y);
+            }
+            if (fSmall) {
+                SDL_Surface *note = pcc_ui_render(fSmall,
+                    "Unpairing only clears PCC's own keys. The console keeps its own list:"
+                    " remove PCC there under Settings > System > Remote Play.");
+                if (note) {
+                    pcc_ui_blit(s, note, x - 180, SCR_H - 200);
+                    SDL_FreeSurface(note);
+                }
+            }
+            pcc_ui_blit(s, pv.result, x - 180, SCR_H - 140);
         } else if (view == VIEW_SETTINGS) {
             for (int i = 0; i < SET_ROWS; i++) {
                 int y = y0 + i * 92;
@@ -643,6 +753,8 @@ int main(void)
     free_surfaces(aboutTx, NABOUT);
     host_view_clear(&hv);
     if (hv.result) SDL_FreeSurface(hv.result);
+    free_surfaces(pv.rows, PCC_HOSTS_MAX);
+    if (pv.result) SDL_FreeSurface(pv.result);
     if (fItem) TTF_CloseFont(fItem);
     if (fSmall) TTF_CloseFont(fSmall);
     if (have_text) TTF_Quit();

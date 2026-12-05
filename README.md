@@ -66,7 +66,7 @@ Three problems this solves, and why streaming is the right shape for each:
 
 Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
 consoles on the LAN, pairs with them, and streams live video + audio with full
-controller feedback. Current version: **1.1.0**.
+controller feedback. Current version: **1.1.1**.
 
 | Done | |
 |---|---|
@@ -74,6 +74,7 @@ controller feedback. Current version: **1.1.0**.
 | UI | menu, host list, settings, about, on-screen character entry |
 | Discovery | PS4 + PS5 SRCH broadcast, console name / IP / state / running app |
 | Pairing | Link Device PIN typed on screen; several consoles remembered |
+| Unpairing | Paired Devices screen; works for consoles that are offline too |
 | Wake | wakeup packet to a console in rest mode |
 | Stream | H.264/H.265 software decode + display, Opus audio out |
 | Input | full DualSense up (touchpad + motion), rumble + lightbar down |
@@ -123,6 +124,13 @@ First run, once per host console:
 3. **Cross** streams. **Triangle** wakes a console that shows STANDBY.
    **R1** rescans.
 
+To undo a pairing, use **Paired Devices** on the main menu: it lists what is in
+`hosts.dat` rather than what answered discovery, so a console that is off,
+moved or sold can still be removed. **Square** unpairs the selected one after a
+confirmation, and PCC deletes its keys for it; using it again needs a fresh
+Link Device PIN. This only clears PCC's side - the console keeps its own list
+of linked devices under Settings - System - Remote Play.
+
 In the stream:
 
 | Hold | |
@@ -131,8 +139,10 @@ In the stream:
 | L1 + R1 + Options | PS button (host home screen) |
 
 Files PCC keeps in `/data/homebrew/PCC/`: `settings.cfg` (plain text,
-hand-editable) and `hosts.dat` (pairing records). A `registered.dat` from an
-older build is imported automatically the first time.
+hand-editable) and `hosts.dat` (pairing records). The pre-1.1 side files
+(`registered.dat`, `account_id.txt`, `pin.txt`) are imported on first run and
+then deleted, so a credential lives in one place only and unpairing really
+removes it.
 
 ## Privacy & credentials
 

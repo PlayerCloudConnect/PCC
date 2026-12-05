@@ -4,9 +4,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #define SETTINGS_PATH PCC_DIR "/settings.cfg"
 #define LEGACY_ACCOUNT_PATH PCC_DIR "/account_id.txt"
+#define LEGACY_PIN_PATH     PCC_DIR "/pin.txt"
 
 void pcc_settings_defaults(PccSettings *s)
 {
@@ -121,6 +123,11 @@ int pcc_settings_save(const PccSettings *s)
     fprintf(f, "dualsense=%d\n",  s->dualsense);
     fprintf(f, "account_id=%s\n", s->account_id);
     fclose(f);
+    /* settings.cfg now holds everything the pre-1.1 side files did. Drop them:
+     * account_id.txt would be a second copy of the ID, and pin.txt is a spent
+     * Link Device PIN that nothing reads any more. */
+    unlink(LEGACY_ACCOUNT_PATH);
+    unlink(LEGACY_PIN_PATH);
     return 0;
 }
 
