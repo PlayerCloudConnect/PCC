@@ -38,4 +38,12 @@ printf '%-16s %s\n' libdatachannel \
     "$(git -C "$ROOT/libdatachannel" rev-parse --short HEAD)"
 echo "--- submodules ---"
 git -C "$ROOT/libdatachannel" submodule status | sed 's/^/    /'
+# Three things this console needs that upstream does not. Both scripts are
+# idempotent and refuse to apply if the code they patch has changed, so a
+# fetch that moves either project forward fails loudly rather than silently
+# producing a library that does not work here. See docs/xcloud.md.
+echo
+echo "=== patches ==="
+python3 "$(dirname "$0")/patch-libjuice.py"
+python3 "$(dirname "$0")/patch-libdatachannel.py"
 echo "=== SETUP COMPLETE - now run scripts/build-xcloud.sh ==="

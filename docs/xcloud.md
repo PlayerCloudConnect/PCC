@@ -29,7 +29,9 @@ xCloud is protocol plumbing already extracted from psbox.
 | HTTPS to Microsoft | **works, verified** — needs the shipped CA bundle |
 | Sign-in chain | **works, verified on-console** — all five steps, and the gsToken is authorised |
 | Session protocol | **works** — session, SDP, ICE, DTLS, SRTP keys all negotiated |
-| Data channels | **blocked** — the payload dies as usrsctp starts |
+| Data channels | **work** — control, input and message open; handshake acknowledged |
+| Video | **arrives** — 3562 H.264 packets, 3.5 MB, 1920x1080, in 15 seconds |
+| Audio | **arrives** — 734 Opus packets |
 
 That libdatachannel cross-compiled for the PS5 untouched was the part expected
 to fight, and it did not. Note this is PCC's first C++ dependency; the SDK's
@@ -174,7 +176,51 @@ and comes from a different host: it is a Passport *purpose* scope
 `login.live.com` even for an account that signed in through the v2.0 endpoint.
 Sending it to the v2.0 token endpoint gets it refused.
 
-**Status: it gets a connection.** Measured on the console:
+**Status: it streams.** Measured on the console, Fallout 3:
+
+```
+ICE/DTLS connected      yes
+message handshake       yes
+chat/control/input/msg  0/1/1/1 open
+server video size       1920x1080
+video RTP               3562 packets, 3550450 bytes
+audio RTP               734 packets
+*** XBOX CLOUD STREAMS TO THIS CONSOLE ***
+```
+
+The chat channel stays closed, which is expected: it carries the microphone
+and nothing asks for it.
+
+What remains is decode and display - the same software H.264 path PCC already
+runs for Remote Play and Steam - plus a jitter buffer, because
+libdatachannel's depacketizer hands over frames with holes.
+
+### The last blocker was 64 KiB of stack
+
+`SctpTransport::doRecv` declares a 65536-byte buffer as a local, and runs on
+one of the sixteen processor threads the library spawns. On this console that
+overflows the thread stack as the frame is set up, and the payload dies with
+no signal and nothing printed - the log simply stops after
+
+```
+Handle upcall
+```
+
+because the PS5 delivers no SIGSEGV to a handler and `std::set_terminate`
+never runs for a stack fault. `scripts/patch-libdatachannel.py` makes the
+buffer `static thread_local`, which costs 64 KiB of TLS per receiving thread
+and nothing else.
+
+usrsctp was investigated first and is blameless: `tools/xcloudprobe/sctp.cpp`
+mirrors libdatachannel's exact setup - every option, in its order, with its
+values, register-at-end - and passes all of it, with `usrsctp_connect`
+returning EINPROGRESS and an INIT on the wire. Two apparent platform problems
+in early versions of that probe were its own bugs, both kept as comments
+there: `SCTP_ENABLE_STREAM_RESET` wants a `struct sctp_assoc_value` and not an
+`int`, and `connect` only returns EINPROGRESS once `usrsctp_set_non_blocking`
+has been called.
+
+**Earlier measurement, before the stack fix:**
 
 ```
 session on FALLOUT3 (entitled)   session created
@@ -251,13 +297,21 @@ two.
 
 ## Next
 
-1. **usrsctp on this console.** The payload ends as SCTP starts, which is the
-   one component nothing has exercised here. Whether it is a missing libc
-   call, a thread, or something in usrsctp's own timers is unknown.
+1. **Decode and display.** The frames are arriving; PCC's existing software
+   H.264 path and blit take it from there.
 2. **The H.264 jitter buffer**: libdatachannel's depacketizer hands over frames
    with holes, so psbox wrote its own and PCC needs the same.
 3. **The 38-byte input reports** for the controller.
-4. **A title list in the UI.** The sign-in screen is done (PCC 1.6.0).
+4. Done: the sign-in screen (1.6.0) and the catalogue grid (1.7.0).
+
+Three patches are needed on this console and all three are scripted, so a
+fresh clone is one command each:
+
+| | |
+|---|---|
+| `scripts/patch-libjuice.py` | resolver-free dual-stack bind, and socktype from the transport |
+| `scripts/patch-libdatachannel.py` | the SCTP receive buffer off the thread stack |
+| `scripts/ps5-getaddrinfo-compat.h` | force-included: getaddrinfo and getnameinfo shims |
 
 Two things ruled out along the way, so nobody looks at them again: **Teredo**
 decoding (this region's candidates are real Azure IPv6, `2603:1030::`, with

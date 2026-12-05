@@ -107,7 +107,7 @@ static const char *MENU[] = {
 #define SET_ROW_NPSSO   (PCC_SETTINGS_ROWS + 1)
 
 static const char *CLOUD_TEXT[] = {
-    "PlayStation Plus cloud streaming",
+    "PlayStation Plus cloud streaming  (Xbox Cloud has its own menu)",
     "",
     "This launches a game on Sony's hardware instead of a console of your own,",
     "so it needs a PS Plus Premium plan and a PSN sign-in token (NPSSO), which",
@@ -117,7 +117,6 @@ static const char *CLOUD_TEXT[] = {
     "ceiling as Remote Play does. 720p is the safer setting.",
     "",
     "Steam Remote Play / Steam Link             see the Steam menu",
-    "Xbox Cloud Gaming                          see the Xbox Cloud menu",
     "",
     "R1: load my games   Square: reload   Circle: back",
     "",
