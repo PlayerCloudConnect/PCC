@@ -10,10 +10,10 @@ fit: PCC already has somewhere to put encoded frames.
 
 ## Status
 
-**The library cross-compiles for the PS5 and runs on the console. Upstream's
-discovery is ignored by current Steam; the build has been moved to the
-`cnapolit/ihslib` `satelight` fork, whose unicast discovery and new pairing
-have not yet been tried on the console.**
+**Discovery works.** The library cross-compiles for the PS5, runs on the
+console, and finds a Steam host on the LAN — but only when built from the
+`cnapolit/ihslib` `satelight` fork. Upstream finds nothing. Authorization
+(pairing) and streaming have not been tried yet.
 
 | | |
 |---|---|
@@ -23,7 +23,8 @@ have not yet been tried on the console.**
 | `libihslib-hid-sdl.a` | builds — the gamepad path |
 | `tools/steamprobe` | links (2.3 MB) and runs on the console |
 | On-console behaviour | client starts, threads run, UDP socket opens, broadcasts send |
-| Discovery reply | none from upstream, with Steam running and reachable — see below |
+| Discovery (fork) | **works** — host found on the broadcast in under 8 seconds |
+| Discovery (upstream) | finds nothing on the same network, with the same Steam |
 
 ## Building it
 
@@ -82,15 +83,29 @@ were separated rather than guessed at:
    unicast, the subnet broadcast (192.168.1.255) *and* 255.255.255.255. So the
    console can receive exactly the kind of packet a discovery reply would be.
 
-Steam therefore receives the discovery request and declines to answer it, which
-makes this a protocol-age problem rather than a network or PS5 one.
+So this was never a network or PS5 problem. The first conclusion drawn here was
+that Steam must be declining to answer the request — but the fork then found
+the host on a plain **broadcast**, in under 8 seconds, with nothing about the
+transport changed. So Steam was answering upstream too, and upstream was
+discarding the reply.
 
-That matches what the `cnapolit/ihslib` `satelight` branch contains:
+The fork's own commit message says what it changed: *"Message types newer than
+the library are ignored rather than treated as errors."* Upstream almost
+certainly treated a message type newer than itself as an error and dropped the
+response on the floor. (That is inference from the two results rather than a
+packet capture of upstream's socket, but nothing else fits: same network, same
+Steam, same console, same broadcast.)
+
+Note what this means for the listener test: it proved inbound UDP reaches the
+console, which was worth knowing, but it could not have detected the real fault
+— Steam replies to the source port of the request, not to 27036.
+
+The `cnapolit/ihslib` `satelight` branch contains:
 
 | commit | |
 |---|---|
 | Pair with current Steam through its key exchange | the new pairing |
-| Stamp pairing tickets, add a game id to stream requests, **unicast discovery** | `IHS_ClientDiscoverAddress()`, "for hosts that broadcasts do not reach" |
+| Stamp pairing tickets, add a game id to stream requests, unicast discovery | also the "ignore newer message types" change — **this is what makes discovery work** |
 | Reassemble data channels the way Steam's receive window does | |
 | Open the socket before the worker starts, close it after it is joined | |
 | hid: never drop a report | |
@@ -100,13 +115,26 @@ remote for comparison. `tools/steamprobe` tries the broadcast first and then
 asks one address directly, which is the combination still to be run on the
 console.
 
+## Measured result
+
+```
+[steamprobe] *** FOUND A STEAM HOST ***
+[steamprobe]   hostname    P_HOST-00
+[steamprobe]   address     192.168.1.50:27036
+[steamprobe]   ostype      20
+[steamprobe]   universe    1
+[steamprobe]   in a game   no
+[steamprobe] RESULT: 2 host(s) answered. The stack works on this console.
+```
+
+Found on the broadcast, so `IHS_ClientDiscoverAddress()` was not needed — it
+stays in the probe as a fallback for a host a broadcast does not reach.
+
 ## Next
 
-1. Run `tools/steamprobe` built against the fork. Broadcast first, then the
-   unicast request to the PC. If a host is reported, the protocol question is
-   settled.
-2. Then authorization (the PIN) — the fork's key exchange is the thing being
-   tested at that point.
-3. Then `src/pcc_steam.c` and a Steam screen, wiring the table above. The
-   fork's `gameId` on a streaming request is how a specific game gets
-   launched rather than streaming the host as it is.
+1. Authorization: `IHS_ClientAuthorizationRequest(client, host, pin)` with a
+   PIN typed on screen. This is where the fork's key exchange gets tested, and
+   it is the last unknown before the streaming path.
+2. Then `src/pcc_steam.c` and a Steam screen, wiring the table above. The
+   fork's `gameId` on a streaming request is how a specific game gets launched
+   rather than streaming the host as it is.
