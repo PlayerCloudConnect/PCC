@@ -38,7 +38,7 @@
 #include "pcc_steam.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.4.0"
+#define PCC_VERSION "1.4.1"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {

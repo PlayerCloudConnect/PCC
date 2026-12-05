@@ -202,22 +202,18 @@ int pcc_steam_init(PccSteam *st, ChiakiLog *log, char *status, int status_sz)
         return -1;
     }
 
-    IHS_ClientDiscoveryCallbacks dcb;
-    memset(&dcb, 0, sizeof dcb);
-    dcb.discovered = on_discovered;
-    IHS_ClientSetDiscoveryCallbacks(st->client, &dcb, st);
+    /* These three live in `st`, not on this stack: ihslib stores the pointer.
+     * See the comment on them in pcc_steam.h. */
+    st->cb_discovery.discovered = on_discovered;
+    IHS_ClientSetDiscoveryCallbacks(st->client, &st->cb_discovery, st);
 
-    IHS_ClientAuthorizationCallbacks acb;
-    memset(&acb, 0, sizeof acb);
-    acb.success = on_auth_success;
-    acb.failed = on_auth_failed;
-    IHS_ClientSetAuthorizationCallbacks(st->client, &acb, st);
+    st->cb_auth.success = on_auth_success;
+    st->cb_auth.failed = on_auth_failed;
+    IHS_ClientSetAuthorizationCallbacks(st->client, &st->cb_auth, st);
 
-    IHS_ClientStreamingCallbacks scb;
-    memset(&scb, 0, sizeof scb);
-    scb.success = on_stream_success;
-    scb.failed = on_stream_failed;
-    IHS_ClientSetStreamingCallbacks(st->client, &scb, st);
+    st->cb_stream.success = on_stream_success;
+    st->cb_stream.failed = on_stream_failed;
+    IHS_ClientSetStreamingCallbacks(st->client, &st->cb_stream, st);
 
     snprintf(status, status_sz, "Steam ready");
     return 0;
@@ -598,6 +594,9 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
         return -1;
     }
 
+    /* Unlike the client callbacks above, these may stay on this stack: ihslib
+     * holds their addresses, and this frame outlives the session - it is
+     * destroyed below, before we return. */
     IHS_StreamSessionCallbacks sc;
     memset(&sc, 0, sizeof sc);
     sc.configuring = sess_configuring;

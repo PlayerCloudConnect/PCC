@@ -55,6 +55,15 @@ typedef struct pcc_steam {
     char     device_name[48];
     IHS_ClientConfig config;
 
+    /* ihslib keeps the ADDRESS of a callback struct rather than copying it -
+     * client->callbacks.discovery->discovered is how it reaches them - so
+     * these have to live as long as the client does. Declaring them on the
+     * stack of whatever function registers them leaves the library holding a
+     * pointer into a dead frame, and the crash lands later, in the callback. */
+    IHS_ClientDiscoveryCallbacks     cb_discovery;
+    IHS_ClientAuthorizationCallbacks cb_auth;
+    IHS_ClientStreamingCallbacks     cb_stream;
+
     /* Callbacks land on ihslib's threads; the blocking helpers spin on these.
      * 0 = still waiting, 1 = succeeded, -1 = failed. */
     volatile int auth_state;
