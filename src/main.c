@@ -40,8 +40,9 @@
 #include "pcc_steam.h"
 #include "pcc_ui.h"
 #include "pcc_xbox.h"
+#include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.7.2"
+#define PCC_VERSION "1.8.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -507,6 +508,16 @@ static void xbox_start(XboxView *xv)
         snprintf(xv->detail, sizeof xv->detail, "Could not start the sign-in.");
         SDL_UnlockMutex(xv->mu);
     }
+}
+
+/* The xCloud session takes half a minute to come up - a server has to be
+ * allocated - so its progress goes onto the line the grid already shows. */
+static void xcloud_progress(void *user, const char *what)
+{
+    XboxView *xv = user;
+    SDL_LockMutex(xv->mu);
+    snprintf(xv->detail, sizeof xv->detail, "%s", what);
+    SDL_UnlockMutex(xv->mu);
 }
 
 static void cloud_view_build(CloudView *cv, TTF_Font *f)
@@ -1170,18 +1181,37 @@ int main(void)
                             xv.sel = 0;
                         }
                     } else if (b == BTN_CROSS) {
-                        /* Honest about where this stands: the session, the
-                         * SDP exchange, ICE and DTLS all work, and then
-                         * libdatachannel faults inside usrsctp's upcall
-                         * before a data channel opens. Launching from here
-                         * would take PCC down with it. */
-                        SDL_LockMutex(xv.mu);
-                        snprintf(xv.detail, sizeof xv.detail,
-                                 "%s - streaming is not working yet.",
-                                 xv.store.t[xv.sel].name[0]
-                                     ? xv.store.t[xv.sel].name
-                                     : xv.store.t[xv.sel].title_id);
-                        SDL_UnlockMutex(xv.mu);
+                        PccStoreTitle *pick = &xv.store.t[xv.sel];
+                        if (!pick->playable) {
+                            /* Browsable but not startable: the catalogue is
+                             * all of xCloud, not a library. Saying so beats
+                             * a refusal from the service. */
+                            SDL_LockMutex(xv.mu);
+                            snprintf(xv.detail, sizeof xv.detail,
+                                     "%s is not included with this account.",
+                                     pick->name[0] ? pick->name
+                                                   : pick->title_id);
+                            SDL_UnlockMutex(xv.mu);
+                        } else {
+                            char st[220] = { 0 };
+                            /* The art worker competes for the network with a
+                             * stream; stop it while playing. */
+                            pcc_store_art_stop(&xv.store);
+                            pcc_xcloud_set_progress(xcloud_progress, &xv);
+                            connect_busy(win, titleTx, fItem, &set);
+                            PccStreamUi sui = { win, pad, fItem, fSmall,
+                                                titleTx };
+                            pcc_xcloud_stream(&chiaki_log_obj, &xv.auth,
+                                              pick->title_id, &set, &sui,
+                                              st, sizeof st);
+                            pcc_xcloud_set_progress(NULL, NULL);
+                            s = SDL_GetWindowSurface(win);
+                            pcc_store_art_start(&xv.store);
+                            SDL_LockMutex(xv.mu);
+                            snprintf(xv.detail, sizeof xv.detail, "%s", st);
+                            SDL_UnlockMutex(xv.mu);
+                            pcc_notify(st);
+                        }
                     }
 
                     /* Keep the focused tile on screen, and fetch names for

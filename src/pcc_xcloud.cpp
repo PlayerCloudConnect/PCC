@@ -1,0 +1,1137 @@
+/* PCC — see pcc_xcloud.h.
+ *
+ * The shape of this file follows what tools/xcloudprobe/session.cpp measured:
+ *
+ *   1. ask for a session        POST /v5/sessions/cloud/play
+ *   2. wait for a server        GET  {session}/state  (ReadyToConnect OR
+ *                                    Provisioned - the order is not fixed)
+ *   3. console-transfer token   POST {session}/connect, for ReadyToConnect
+ *   4. offer and answer         POST/GET {session}/sdp
+ *   5. candidates both ways     POST/GET {session}/ice
+ *   6. handshake on `message`, then the web client's config sequence
+ *   7. video, audio and 38-byte input reports over WebRTC
+ *
+ * Three patches to the WebRTC stack are needed on this console and are applied
+ * by scripts/setup-xcloud.sh; without them this cannot work. See
+ * docs/xcloud.md.
+ */
+#include <atomic>
+#include <chrono>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <rtc/rtc.hpp>
+
+extern "C" {
+/* json-c's linkhash.h (via pcc_xbox.h) defines a dozen static inline helpers,
+ * and a C++ translation unit that uses none of them trips
+ * -Wunused-function on every one. Their header, our warning. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+
+#include <curl/curl.h>
+#include <opus/opus.h>
+
+#include <chiaki/ffmpegdecoder.h>
+
+#include "pcc_settings.h"
+#include "pcc_ui.h"
+#include "pcc_video.h"
+#include "pcc_xbox.h"
+#include "pcc_xcloud.h"
+
+#pragma clang diagnostic pop
+}
+
+/* The web client's own ids. The access key is a constant of the protocol, not
+ * a secret: the control channel refuses the authorization request without it. */
+#define CONTROL_ACCESS_KEY "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E"
+#define HANDSHAKE_ID       "be0bfc6d-1e83-4c8a-90ed-fa8601c5a179"
+#define CLIENT_INSTALL_ID  "c97d7ee0-73b2-4239-bf1d-9d805a338429"
+
+/* The PS5's libc is FreeBSD-derived but does not ship timingsafe_bcmp, which
+ * libsrtp wants for comparing authentication tags. Deliberately NOT memcmp:
+ * memcmp may return as soon as it finds a difference, and the timing of that
+ * leaks how much of a tag was correct. */
+extern "C" int timingsafe_bcmp(const void *a, const void *b, size_t n)
+{
+    const unsigned char *p = static_cast<const unsigned char *>(a);
+    const unsigned char *q = static_cast<const unsigned char *>(b);
+    unsigned char diff = 0;
+    for (size_t i = 0; i < n; i++) {
+        diff |= static_cast<unsigned char>(p[i] ^ q[i]);
+    }
+    return diff != 0;
+}
+
+static PccXcloudProgress g_progress = nullptr;
+static void *g_progress_user = nullptr;
+
+void pcc_xcloud_set_progress(PccXcloudProgress cb, void *user)
+{
+    g_progress = cb;
+    g_progress_user = user;
+}
+
+static void say(const char *fmt, ...)
+{
+    char line[200];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    std::printf("[PCC] xcloud: %s\n", line);
+    if (g_progress) {
+        g_progress(g_progress_user, line);
+    }
+}
+
+static void sleep_ms(int ms)
+{
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
+
+/* ----- JSON conveniences (json-c, via pcc_xbox.h) ----------------------- */
+
+static std::string jdump(json_object *o)
+{
+    std::string s = json_object_to_json_string(o);
+    json_object_put(o);
+    return s;
+}
+
+static void jset_s(json_object *o, const char *k, const std::string &v)
+{
+    json_object_object_add(o, k, json_object_new_string(v.c_str()));
+}
+
+static void jset_i(json_object *o, const char *k, int v)
+{
+    json_object_object_add(o, k, json_object_new_int(v));
+}
+
+static void jset_b(json_object *o, const char *k, bool v)
+{
+    json_object_object_add(o, k, json_object_new_boolean(v));
+}
+
+static json_object *jver(int lo, int hi)
+{
+    json_object *v = json_object_new_object();
+    jset_i(v, "minVersion", lo);
+    jset_i(v, "maxVersion", hi);
+    return v;
+}
+
+/* Both /sdp and /ice answer with their payload as a JSON string inside an
+ * "exchangeResponse" field, so it needs parsing twice. */
+static json_object *exchange_payload(json_object *j)
+{
+    json_object *ex = xc_jobj(j, "exchangeResponse");
+    if (!ex) {
+        return nullptr;
+    }
+    if (json_object_get_type(ex) == json_type_string) {
+        return json_tokener_parse(json_object_get_string(ex));
+    }
+    return json_object_get(ex);
+}
+
+/* ----- the session ------------------------------------------------------ */
+
+namespace {
+
+struct Session {
+    const XcAuth *auth = nullptr;
+    std::string   path;
+
+    std::string url(const std::string &suffix) const
+    {
+        std::string p = path;
+        if (!p.empty() && p[0] != '/') {
+            p.insert(p.begin(), '/');
+        }
+        return std::string(auth->base_uri) + p + suffix;
+    }
+
+    long call(const char *method, const std::string &u, const std::string *body,
+              XcBuf *out) const
+    {
+        return xc_gssv(method, u.c_str(), auth->gstoken,
+                       body ? body->c_str() : nullptr, out);
+    }
+};
+
+std::vector<std::string> mids_in_order(const std::string &sdp)
+{
+    std::vector<std::string> mids;
+    for (size_t p = sdp.find("a=mid:"); p != std::string::npos;
+         p = sdp.find("a=mid:", p + 1)) {
+        size_t start = p + 6;
+        size_t end = sdp.find_first_of("\r\n", start);
+        mids.push_back(sdp.substr(start, end == std::string::npos
+                                             ? std::string::npos
+                                             : end - start));
+    }
+    return mids;
+}
+
+bool start_session(Session &s, const std::string &title_id, long *status)
+{
+    json_object *settings = json_object_new_object();
+    jset_s(settings, "nanoVersion", "V3;WebrtcTransport.dll");
+    jset_b(settings, "enableTextToSpeech", false);
+    jset_b(settings, "magnifier", false);
+    jset_i(settings, "highContrast", 0);
+    jset_s(settings, "locale", "en-US");
+    jset_b(settings, "useIceConnection", false);
+    jset_i(settings, "timezoneOffsetMinutes", 0);
+    jset_s(settings, "sdkType", "web");
+    /* Must agree with X-MS-Device-Info, which claims a Windows desktop - that
+     * is what the service gives 1080p to, and 1080p is this display. */
+    jset_s(settings, "osName", "windows");
+    jset_b(settings, "enableOptionalDataCollection", false);
+
+    char sid[37];
+    xc_uuid4(sid);
+
+    json_object *body = json_object_new_object();
+    jset_s(body, "clientSessionId", sid);
+    jset_s(body, "titleId", title_id);
+    jset_s(body, "systemUpdateGroup", "");
+    json_object_object_add(body, "settings", settings);
+    jset_s(body, "serverId", "");
+    json_object_object_add(body, "fallbackRegionNames",
+                           json_object_new_array());
+
+    std::string payload = jdump(body);
+    std::string u = std::string(s.auth->base_uri) + "/v5/sessions/cloud/play";
+
+    XcBuf b = { nullptr, 0 };
+    long st = s.call("POST", u, &payload, &b);
+    *status = st;
+
+    json_object *j = b.data ? json_tokener_parse(b.data) : nullptr;
+    char p[256] = { 0 };
+    bool ok = (st >= 200 && st < 300) && j
+              && xc_jstr(j, "sessionPath", p, sizeof p) && p[0];
+    if (ok) {
+        s.path = p;
+    } else if (b.data) {
+        /* The service says why in words worth passing on - NoEntitlement is
+         * the common one and is not a fault. */
+        char code[96] = { 0 };
+        if (j) {
+            xc_jstr(j, "code", code, sizeof code);
+        }
+        say("session refused (HTTP %ld%s%s)", st, code[0] ? ", " : "", code);
+    }
+    if (j) json_object_put(j);
+    xc_buf_free(&b);
+    return ok;
+}
+
+std::string session_state(const Session &s, std::string &error_out)
+{
+    XcBuf b = { nullptr, 0 };
+    long st = s.call("GET", s.url("/state"), nullptr, &b);
+    std::string state;
+    if (st == 200 && b.data) {
+        json_object *j = json_tokener_parse(b.data);
+        char raw[64] = { 0 };
+        xc_jstr(j, "state", raw, sizeof raw);
+        state = raw;
+        json_object *det = xc_jobj(j, "errorDetails");
+        if (det) {
+            char code[128] = { 0 }, msg[200] = { 0 };
+            xc_jstr(det, "code", code, sizeof code);
+            xc_jstr(det, "message", msg, sizeof msg);
+            if (code[0] || msg[0]) {
+                error_out = std::string(code) + " " + msg;
+            }
+        }
+        if (j) json_object_put(j);
+    }
+    xc_buf_free(&b);
+    return state;
+}
+
+/* Waits for `want` or `or_else`, reporting which. Failed and Expired are
+ * terminal: a session nobody connects to is expired by the service, and
+ * sitting through that wasted a run while this was being written. */
+bool wait_for_state(const Session &s, const char *want, const char *or_else,
+                    int seconds, std::string *reached)
+{
+    std::string state, err;
+    for (int i = 0; i < seconds; i += 2) {
+        std::string now = session_state(s, err);
+        if (!now.empty() && now != state) {
+            state = now;
+            say("%s...", state.c_str());
+        }
+        if (state == want || (or_else && state == or_else)) {
+            if (reached) {
+                *reached = state;
+            }
+            return true;
+        }
+        if (state == "Failed" || state == "Expired") {
+            say("the service %s the session%s%s",
+                state == "Expired" ? "expired" : "failed",
+                err.empty() ? "" : ": ", err.c_str());
+            return false;
+        }
+        sleep_ms(2000);
+    }
+    say("timed out waiting for a server");
+    return false;
+}
+
+bool session_connect(const Session &s, const std::string &transfer_token)
+{
+    json_object *body = json_object_new_object();
+    jset_s(body, "userToken", transfer_token);
+    std::string payload = jdump(body);
+
+    XcBuf b = { nullptr, 0 };
+    long st = s.call("POST", s.url("/connect"), &payload, &b);
+    xc_buf_free(&b);
+    return st >= 200 && st < 300;
+}
+
+bool send_offer(const Session &s, const std::string &sdp)
+{
+    json_object *chat_fmt = json_object_new_object();
+    jset_s(chat_fmt, "codec", "opus");
+    jset_s(chat_fmt, "container", "webm");
+
+    json_object *chat_cfg = json_object_new_object();
+    jset_i(chat_cfg, "bytesPerSample", 2);
+    jset_i(chat_cfg, "expectedClipDurationMs", 20);
+    json_object_object_add(chat_cfg, "format", chat_fmt);
+    jset_i(chat_cfg, "numChannels", 1);
+    jset_i(chat_cfg, "sampleFrequencyHz", 24000);
+
+    json_object *cfg = json_object_new_object();
+    json_object_object_add(cfg, "chatConfiguration", chat_cfg);
+    json_object_object_add(cfg, "chat", jver(1, 1));
+    json_object_object_add(cfg, "control", jver(1, 3));
+    json_object_object_add(cfg, "input", jver(1, 9));
+    json_object_object_add(cfg, "message", jver(1, 1));
+
+    json_object *body = json_object_new_object();
+    jset_s(body, "messageType", "offer");
+    jset_s(body, "sdp", sdp);
+    jset_s(body, "requestId", "1");
+    json_object_object_add(body, "configuration", cfg);
+
+    std::string payload = jdump(body);
+    XcBuf b = { nullptr, 0 };
+    long st = s.call("POST", s.url("/sdp"), &payload, &b);
+    xc_buf_free(&b);
+    return st >= 200 && st < 300;
+}
+
+std::string poll_answer(const Session &s, bool &failed)
+{
+    failed = false;
+    XcBuf b = { nullptr, 0 };
+    long st = s.call("GET", s.url("/sdp"), nullptr, &b);
+    std::string answer;
+    if (st == 204) {
+        xc_buf_free(&b);
+        return answer;
+    }
+    if (st != 200 || !b.data) {
+        failed = true;
+        xc_buf_free(&b);
+        return answer;
+    }
+    json_object *j = json_tokener_parse(b.data);
+    json_object *payload = exchange_payload(j);
+    if (payload) {
+        char status[64] = { 0 };
+        xc_jstr(payload, "status", status, sizeof status);
+        if (status[0] && strcmp(status, "success") != 0) {
+            failed = true;
+        } else {
+            json_object *sdp = xc_jobj(payload, "sdp");
+            if (sdp && json_object_get_type(sdp) == json_type_string) {
+                answer = json_object_get_string(sdp);
+            }
+        }
+        json_object_put(payload);
+    }
+    if (j) json_object_put(j);
+    xc_buf_free(&b);
+    return answer;
+}
+
+struct Ice {
+    std::string candidate;
+    std::string mid;
+    int         mline = 0;
+};
+
+void send_candidates(const Session &s, const std::vector<Ice> &cands)
+{
+    json_object *list = json_object_new_array();
+    for (const auto &c : cands) {
+        json_object *v = json_object_new_object();
+        jset_s(v, "candidate", c.candidate);
+        jset_s(v, "sdpMid", c.mid);
+        jset_i(v, "sdpMLineIndex", c.mline);
+        json_object_array_add(list, v);
+    }
+    json_object *body = json_object_new_object();
+    jset_s(body, "messageType", "iceCandidate");
+    json_object_object_add(body, "candidate", list);
+
+    std::string payload = jdump(body);
+    XcBuf b = { nullptr, 0 };
+    s.call("POST", s.url("/ice"), &payload, &b);
+    xc_buf_free(&b);
+}
+
+std::vector<Ice> poll_candidates(const Session &s)
+{
+    std::vector<Ice> out;
+    XcBuf b = { nullptr, 0 };
+    long st = s.call("GET", s.url("/ice"), nullptr, &b);
+    if (st != 200 || !b.data) {
+        xc_buf_free(&b);
+        return out;
+    }
+    json_object *j = json_tokener_parse(b.data);
+    json_object *payload = exchange_payload(j);
+    if (payload && json_object_get_type(payload) == json_type_array) {
+        size_t n = json_object_array_length(payload);
+        for (size_t i = 0; i < n; i++) {
+            json_object *c = json_object_array_get_idx(payload, i);
+            char cand[512] = { 0 }, mid[32] = { 0 };
+            xc_jstr(c, "candidate", cand, sizeof cand);
+            xc_jstr(c, "sdpMid", mid, sizeof mid);
+            if (cand[0]) {
+                out.push_back({ cand, mid, xc_jint(c, "sdpMLineIndex", 0) });
+            }
+        }
+    }
+    if (payload) json_object_put(payload);
+    if (j) json_object_put(j);
+    xc_buf_free(&b);
+    return out;
+}
+
+void stop_session(const Session &s)
+{
+    if (s.path.empty()) {
+        return;
+    }
+    XcBuf b = { nullptr, 0 };
+    s.call("DELETE", s.url(""), nullptr, &b);
+    xc_buf_free(&b);
+}
+
+void keepalive(const Session &s)
+{
+    XcBuf b = { nullptr, 0 };
+    s.call("POST", s.url("/keepalive"), nullptr, &b);
+    xc_buf_free(&b);
+}
+
+/* ----- the stream ------------------------------------------------------- */
+
+struct Channels {
+    std::shared_ptr<rtc::DataChannel> chat, control, input, message;
+};
+
+std::string message_envelope(const char *target, json_object *content)
+{
+    char id[37];
+    xc_uuid4(id);
+    json_object *v = json_object_new_object();
+    jset_s(v, "type", "Message");
+    jset_s(v, "content", jdump(content));
+    jset_s(v, "id", id);
+    jset_s(v, "target", target);
+    jset_s(v, "cv", "");
+    return jdump(v);
+}
+
+void send_text(const std::shared_ptr<rtc::DataChannel> &ch,
+               const std::string &text)
+{
+    if (ch && ch->isOpen()) {
+        try {
+            ch->send(text);
+        } catch (const std::exception &) {
+            /* A channel that closed under us is the session ending, which the
+             * loop notices on its own. */
+        }
+    }
+}
+
+/* Report type 8: the 14-byte header then one byte of touch points. */
+void send_client_metadata(const std::shared_ptr<rtc::DataChannel> &ch)
+{
+    uint8_t b[15] = { 0 };
+    uint16_t type = 8;
+    std::memcpy(b, &type, 2);
+    double ts = (double)SDL_GetTicks();
+    std::memcpy(b + 6, &ts, 8);
+    b[14] = 1;
+    if (ch && ch->isOpen()) {
+        try {
+            ch->send(reinterpret_cast<const std::byte *>(b), sizeof b);
+        } catch (const std::exception &) {
+        }
+    }
+}
+
+void send_gamepad_changed(const Channels &ch, int index, bool added)
+{
+    json_object *v = json_object_new_object();
+    jset_s(v, "message", "gamepadChanged");
+    jset_i(v, "gamepadIndex", index);
+    jset_b(v, "wasAdded", added);
+    send_text(ch.control, jdump(v));
+}
+
+/* What the web client sends once the message channel is up. The service waits
+ * for this before it starts the picture, so none of it is optional. */
+void send_client_config(const Channels &ch)
+{
+    json_object *ver = json_object_new_array();
+    json_object_array_add(ver, json_object_new_int(0));
+    json_object_array_add(ver, json_object_new_int(2));
+    json_object_array_add(ver, json_object_new_int(0));
+    json_object *ui = json_object_new_object();
+    json_object_object_add(ui, "version", ver);
+    json_object_object_add(ui, "systemUis", json_object_new_array());
+    send_text(ch.message,
+              message_envelope("/streaming/systemUi/configuration", ui));
+
+    json_object *install = json_object_new_object();
+    jset_s(install, "clientAppInstallId", CLIENT_INSTALL_ID);
+    send_text(ch.message,
+              message_envelope("/streaming/properties/clientappinstallidchanged",
+                               install));
+
+    json_object *orientation = json_object_new_object();
+    jset_i(orientation, "orientation", 0);
+    send_text(ch.message,
+              message_envelope("/streaming/characteristics/orientationchanged",
+                               orientation));
+
+    json_object *touch = json_object_new_object();
+    jset_b(touch, "touchInputEnabled", false);
+    send_text(ch.message,
+              message_envelope("/streaming/characteristics/touchinputenabledchanged",
+                               touch));
+
+    send_text(ch.message,
+              message_envelope("/streaming/characteristics/clientdevicecapabilities",
+                               json_object_new_object()));
+
+    json_object *dims = json_object_new_object();
+    /* The panel's physical size in millimetres, as the web client derives it
+     * for a 19-inch 16:9; the service only cares about the ratio. */
+    jset_i(dims, "horizontal", 423);
+    jset_i(dims, "vertical", 238);
+    jset_i(dims, "preferredWidth", PCC_SCR_W);
+    jset_i(dims, "preferredHeight", PCC_SCR_H);
+    jset_i(dims, "safeAreaLeft", 0);
+    jset_i(dims, "safeAreaTop", 0);
+    jset_i(dims, "safeAreaRight", PCC_SCR_W);
+    jset_i(dims, "safeAreaBottom", PCC_SCR_H);
+    jset_b(dims, "supportsCustomResolution", true);
+    send_text(ch.message,
+              message_envelope("/streaming/characteristics/dimensionschanged",
+                               dims));
+
+    json_object *constrain = json_object_new_object();
+    jset_b(constrain, "constrain", false);
+    char id[37];
+    xc_uuid4(id);
+    json_object *tx = json_object_new_object();
+    jset_s(tx, "type", "TransactionStart");
+    jset_s(tx, "content", jdump(constrain));
+    jset_s(tx, "id", id);
+    jset_s(tx, "target", "/streaming/title/constrain");
+    jset_s(tx, "cv", "");
+    send_text(ch.message, jdump(tx));
+}
+
+/* The resolution tier. The service decides the stream from what the client
+ * claims to be, and then this asks for one of its named tiers. */
+void send_resolution(const Channels &ch, const char *alias)
+{
+    json_object *v = json_object_new_object();
+    jset_s(v, "message", "userRequestedResolutionUpdate");
+    jset_s(v, "resolutionAlias", alias);
+    send_text(ch.control, jdump(v));
+}
+
+/* ----- the 38-byte gamepad report --------------------------------------- */
+
+/* Xbox's button bits, which are not the PS5's. */
+enum {
+    XB_NEXUS  = 1 << 1,
+    XB_MENU   = 1 << 2,   /* Options */
+    XB_VIEW   = 1 << 3,   /* Touchpad, as the nearest thing */
+    XB_A      = 1 << 4,
+    XB_B      = 1 << 5,
+    XB_X      = 1 << 6,
+    XB_Y      = 1 << 7,
+    XB_UP     = 1 << 8,
+    XB_DOWN   = 1 << 9,
+    XB_LEFT   = 1 << 10,
+    XB_RIGHT  = 1 << 11,
+    XB_LB     = 1 << 12,
+    XB_RB     = 1 << 13,
+    XB_LTHUMB = 1 << 14,
+    XB_RTHUMB = 1 << 15,
+};
+
+void put16(uint8_t *b, size_t at, uint16_t v)
+{
+    b[at] = (uint8_t)v;
+    b[at + 1] = (uint8_t)(v >> 8);
+}
+
+void put32(uint8_t *b, size_t at, uint32_t v)
+{
+    for (int i = 0; i < 4; i++) {
+        b[at + i] = (uint8_t)(v >> (8 * i));
+    }
+}
+
+/* Which buttons are physically down, in the service's own bit order. It uses
+ * this to tell a held button from a repeated report. */
+uint32_t physicality(uint16_t buttons)
+{
+    uint32_t p = 0;
+    if (buttons & XB_UP)     p |= 1 << 0;
+    if (buttons & XB_DOWN)   p |= 1 << 1;
+    if (buttons & XB_LEFT)   p |= 1 << 2;
+    if (buttons & XB_RIGHT)  p |= 1 << 3;
+    if (buttons & XB_MENU)   p |= 1 << 4;
+    if (buttons & XB_VIEW)   p |= 1 << 5;
+    if (buttons & XB_LTHUMB) p |= 1 << 6;
+    if (buttons & XB_RTHUMB) p |= 1 << 7;
+    if (buttons & XB_LB)     p |= 1 << 8;
+    if (buttons & XB_RB)     p |= 1 << 9;
+    if (buttons & XB_NEXUS)  p |= 1 << 10;
+    return p;
+}
+
+/* The DualSense as an Xbox pad. Button indices are the ps5 SDL driver's, the
+ * same map the Remote Play and Steam paths use. Cross is A and Circle is B,
+ * which is the layout the games expect rather than the one printed on the
+ * controller. */
+void build_gamepad_report(uint8_t out[38], uint32_t seq, SDL_Joystick *pad,
+                          unsigned withhold)
+{
+    std::memset(out, 0, 38);
+    put16(out, 0, 2);          /* kReportGamepad */
+    put32(out, 2, seq);
+    double ts = (double)SDL_GetTicks();
+    std::memcpy(out + 6, &ts, 8);
+
+    size_t o = 14;
+    out[o++] = 1;              /* one frame in this report */
+    out[o++] = 0;              /* pad index */
+
+    uint16_t buttons = 0;
+    if (!pad) {
+        put16(out, o, 0);
+        return;
+    }
+    struct { int btn; uint16_t bit; } map[] = {
+        { 0,  XB_A },      { 1,  XB_B },      { 2,  XB_X },  { 3,  XB_Y },
+        { 4,  XB_VIEW },   { 6,  XB_MENU },   { 7,  XB_LTHUMB },
+        { 8,  XB_RTHUMB }, { 9,  XB_LB },     { 10, XB_RB },
+        { 11, XB_UP },     { 12, XB_DOWN },   { 13, XB_LEFT },
+        { 14, XB_RIGHT },
+    };
+    for (auto &m : map) {
+        if (SDL_JoystickGetButton(pad, m.btn)) {
+            buttons |= m.bit;
+        }
+    }
+    /* While the exit combo is held, its buttons are not forwarded - otherwise
+     * leaving a stream presses things in the game on the way out. Only the
+     * combo's own buttons are withheld. */
+    if (withhold & PCC_CB_L1)       buttons &= (uint16_t)~XB_LB;
+    if (withhold & PCC_CB_R1)       buttons &= (uint16_t)~XB_RB;
+    if (withhold & PCC_CB_TOUCHPAD) buttons &= (uint16_t)~XB_VIEW;
+    if (withhold & PCC_CB_OPTIONS)  buttons &= (uint16_t)~XB_MENU;
+    if (withhold & PCC_CB_L3)       buttons &= (uint16_t)~XB_LTHUMB;
+    if (withhold & PCC_CB_R3)       buttons &= (uint16_t)~XB_RTHUMB;
+
+    put16(out, o, buttons);
+    put16(out, o + 2, (uint16_t)SDL_JoystickGetAxis(pad, 0));
+    /* SDL's Y is down-positive and so is the report's, so it passes through -
+     * the same convention the chiaki path relies on. */
+    put16(out, o + 4, (uint16_t)SDL_JoystickGetAxis(pad, 1));
+    put16(out, o + 6, (uint16_t)SDL_JoystickGetAxis(pad, 2));
+    put16(out, o + 8, (uint16_t)SDL_JoystickGetAxis(pad, 3));
+    /* Triggers are 0..65535 here, from SDL's -32768..32767. */
+    put16(out, o + 10,
+          (uint16_t)((SDL_JoystickGetAxis(pad, 4) + 32768) & 0xffff));
+    put16(out, o + 12,
+          (uint16_t)((SDL_JoystickGetAxis(pad, 5) + 32768) & 0xffff));
+    put32(out, o + 14, physicality(buttons));
+    put32(out, o + 18, 0);     /* virtual physicality */
+}
+
+}  // namespace
+
+/* ----- what the callbacks hand to the loop ------------------------------ */
+
+struct Stream {
+    ChiakiFfmpegDecoder dec;
+    int  dec_ready = 0;
+
+    std::atomic<bool> frame_ready { false };
+    std::atomic<bool> handshook { false };
+    std::atomic<bool> gone { false };      /* the service said the title quit */
+    std::atomic<uint64_t> video_packets { 0 };
+    std::atomic<uint64_t> audio_packets { 0 };
+
+    /* Audio, exactly as the Steam path does it: opus to SDL's queue. */
+    OpusDecoder *opus = nullptr;
+    SDL_AudioDeviceID audio = 0;
+    int channels = 2;
+};
+
+extern "C" void pcc_xcloud_frame_available(ChiakiFfmpegDecoder *, void *user)
+{
+    static_cast<Stream *>(user)->frame_ready = true;
+}
+
+int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
+                      const char *title_id, const PccSettings *set,
+                      const PccStreamUi *ui, char *status, int statussz)
+{
+    Session s;
+    s.auth = auth;
+    Stream str;
+
+    long http = 0;
+    say("asking for a session");
+    if (!start_session(s, title_id, &http)) {
+        snprintf(status, statussz,
+                 http == 400 ? "This account cannot play that title."
+                             : "The service would not start a session.");
+        return -1;
+    }
+
+    int presented = 0;
+    std::string reached;
+
+    say("waiting for a server");
+    if (!wait_for_state(s, "ReadyToConnect", "Provisioned", 180, &reached)) {
+        snprintf(status, statussz, "No server became ready.");
+        stop_session(s);
+        return -1;
+    }
+
+    if (reached == "ReadyToConnect") {
+        say("signing the session in");
+        static char transfer[XC_TOKEN_MAX];
+        if (!xc_auth_transfer_token(auth, transfer, sizeof transfer, "PCC")
+            || !session_connect(s, transfer)) {
+            snprintf(status, statussz, "The session would not connect.");
+            stop_session(s);
+            return -1;
+        }
+        if (!wait_for_state(s, "Provisioned", nullptr, 180, nullptr)) {
+            snprintf(status, statussz, "The session never finished starting.");
+            stop_session(s);
+            return -1;
+        }
+    }
+
+    try {
+        rtc::Configuration config;
+        config.disableAutoNegotiation = true;
+        /* No bindAddress: libjuice is patched to build the wildcard itself and
+         * prefer dual-stack, because this console's resolver cannot answer the
+         * question at all. See scripts/patch-libjuice.py. */
+
+        auto pc = std::make_shared<rtc::PeerConnection>(config);
+
+        std::mutex mu;
+        std::vector<rtc::Candidate> local;
+        std::atomic<bool> gathered { false };
+        std::atomic<bool> connected { false };
+
+        pc->onLocalCandidate([&](rtc::Candidate c) {
+            std::lock_guard<std::mutex> lock(mu);
+            local.push_back(std::move(c));
+        });
+        pc->onGatheringStateChange([&](rtc::PeerConnection::GatheringState g) {
+            if (g == rtc::PeerConnection::GatheringState::Complete) {
+                gathered = true;
+            }
+        });
+        pc->onStateChange([&](rtc::PeerConnection::State st) {
+            if (st == rtc::PeerConnection::State::Connected) {
+                connected = true;
+            } else if (st == rtc::PeerConnection::State::Failed
+                       || st == rtc::PeerConnection::State::Closed) {
+                str.gone = true;
+            }
+        });
+
+        Channels ch;
+        rtc::DataChannelInit chat_init;
+        chat_init.protocol = "chatV1";
+        rtc::DataChannelInit control_init;
+        control_init.protocol = "controlV1";
+        rtc::DataChannelInit input_init;
+        input_init.protocol = "1.0";
+        input_init.reliability.unordered = true;
+        input_init.reliability.maxRetransmits = 0;
+        rtc::DataChannelInit message_init;
+        message_init.protocol = "messageV1";
+
+        ch.chat = pc->createDataChannel("chat", chat_init);
+        ch.control = pc->createDataChannel("control", control_init);
+        ch.input = pc->createDataChannel("input", input_init);
+        ch.message = pc->createDataChannel("message", message_init);
+
+        ch.message->onOpen([&] {
+            json_object *hs = json_object_new_object();
+            jset_s(hs, "type", "Handshake");
+            jset_s(hs, "version", "messageV1");
+            jset_s(hs, "id", HANDSHAKE_ID);
+            jset_s(hs, "cv", "0");
+            send_text(ch.message, jdump(hs));
+        });
+
+        ch.message->onMessage([&](rtc::message_variant m) {
+            auto *text = std::get_if<std::string>(&m);
+            if (!text) {
+                return;
+            }
+            json_object *j = json_tokener_parse(text->c_str());
+            char type[64] = { 0 }, target[160] = { 0 };
+            xc_jstr(j, "type", type, sizeof type);
+            xc_jstr(j, "target", target, sizeof target);
+
+            if (strcmp(type, "HandshakeAck") == 0) {
+                json_object *a = json_object_new_object();
+                jset_s(a, "message", "authorizationRequest");
+                jset_s(a, "accessKey", CONTROL_ACCESS_KEY);
+                send_text(ch.control, jdump(a));
+                /* Reset the slot, then attach: the web client's own order. */
+                send_gamepad_changed(ch, 0, true);
+                send_gamepad_changed(ch, 0, false);
+                send_gamepad_changed(ch, 0, true);
+                send_client_metadata(ch.input);
+                send_client_config(ch);
+                /* 720p when the settings ask for it - decode here is
+                 * software, and this is the one knob the service offers. */
+                send_resolution(ch, set->res <= 720 ? "720" : "1080");
+                str.handshook = true;
+            } else if (strcmp(target,
+                              "/streaming/sessionLifetimeManagement/"
+                              "serverInitiatedDisconnect") == 0) {
+                str.gone = true;
+            }
+            if (j) json_object_put(j);
+        });
+
+        /* Audio, sendrecv as the browser offers it; video receive-only. */
+        rtc::Description::Audio audio("0", rtc::Description::Direction::SendRecv);
+        audio.addOpusCodec(111, "minptime=10;useinbandfec=1;stereo=1");
+        audio.addSSRC(1234567, "audio");
+        auto audio_track = pc->addTrack(audio);
+
+        rtc::Description::Video video("1", rtc::Description::Direction::RecvOnly);
+        video.addH264Codec(100, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640033");
+        video.addH264Codec(101, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64002a");
+        video.addH264Codec(102, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d0033");
+        video.addH264Codec(104, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");
+        video.addH264Codec(106, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f");
+        auto video_track = pc->addTrack(video);
+
+        /* H.264 arrives as RTP; the depacketizer reassembles access units and
+         * hands them over with Annex-B start codes, which is exactly what the
+         * decoder PCC already uses for Remote Play and Steam wants. */
+        auto h264 = std::make_shared<rtc::H264RtpDepacketizer>(
+            rtc::NalUnit::Separator::LongStartSequence);
+        video_track->setMediaHandler(h264);
+        video_track->onFrame([&](rtc::binary frame, rtc::FrameInfo) {
+            str.video_packets++;
+            if (!str.dec_ready || frame.empty()) {
+                return;
+            }
+            chiaki_ffmpeg_decoder_video_sample_cb(
+                reinterpret_cast<uint8_t *>(frame.data()), frame.size(), 0,
+                false, &str.dec);
+        });
+
+        auto opus_depack = std::make_shared<rtc::OpusRtpDepacketizer>();
+        audio_track->setMediaHandler(opus_depack);
+        audio_track->onFrame([&](rtc::binary frame, rtc::FrameInfo) {
+            str.audio_packets++;
+            if (!str.opus || !str.audio || frame.empty()) {
+                return;
+            }
+            int16_t pcm[5760 * 2];
+            int samples = opus_decode(
+                str.opus, reinterpret_cast<const unsigned char *>(frame.data()),
+                (opus_int32)frame.size(), pcm, 5760, 0);
+            if (samples <= 0) {
+                return;
+            }
+            /* Dropped rather than queued without limit: latency matters more
+             * than completeness, the same cap the Remote Play path uses. */
+            if (SDL_GetQueuedAudioSize(str.audio)
+                > (Uint32)(samples * str.channels * 2 * 8)) {
+                return;
+            }
+            SDL_QueueAudio(str.audio, pcm,
+                           (Uint32)(samples * str.channels * 2));
+        });
+
+        /* The decoder and the audio device, before anything can arrive. */
+        if (chiaki_ffmpeg_decoder_init(&str.dec, log, CHIAKI_CODEC_H264,
+                                       (unsigned int)set->fps, nullptr, nullptr,
+                                       pcc_xcloud_frame_available, &str)
+            != CHIAKI_ERR_SUCCESS) {
+            snprintf(status, statussz, "The video decoder would not start.");
+            stop_session(s);
+            return -1;
+        }
+        str.dec_ready = 1;
+
+        int err = 0;
+        str.channels = 2;
+        str.opus = opus_decoder_create(48000, str.channels, &err);
+        if (str.opus && err == OPUS_OK) {
+            SDL_AudioSpec want;
+            std::memset(&want, 0, sizeof want);
+            want.freq = 48000;
+            want.format = AUDIO_S16SYS;
+            want.channels = 2;
+            want.samples = 1024;
+            want.callback = nullptr;
+            str.audio = SDL_OpenAudioDevice(nullptr, 0, &want, nullptr, 0);
+            if (str.audio) {
+                SDL_PauseAudioDevice(str.audio, 0);
+            }
+        }
+        if (!str.audio) {
+            /* Not fatal: a game with no sound beats no game. */
+            say("no audio device - running silent");
+        }
+
+        say("negotiating");
+        pc->setLocalDescription(rtc::Description::Type::Offer);
+        for (int i = 0; i < 100 && !gathered; i++) {
+            sleep_ms(100);
+        }
+        auto desc = pc->localDescription();
+        if (!desc) {
+            snprintf(status, statussz, "No connection offer could be made.");
+            stop_session(s);
+            return -1;
+        }
+        std::string offer = std::string(desc.value());
+
+        if (!send_offer(s, offer)) {
+            snprintf(status, statussz, "The service refused the offer.");
+            stop_session(s);
+            return -1;
+        }
+        std::string answer;
+        for (int i = 0; i < 60 && answer.empty(); i++) {
+            bool failed = false;
+            answer = poll_answer(s, failed);
+            if (failed) {
+                break;
+            }
+            if (answer.empty()) {
+                sleep_ms(500);
+            }
+        }
+        if (answer.empty()) {
+            snprintf(status, statussz, "The service never answered the offer.");
+            stop_session(s);
+            return -1;
+        }
+        pc->setRemoteDescription(
+            rtc::Description(answer, rtc::Description::Type::Answer));
+
+        std::vector<std::string> mids = mids_in_order(offer);
+        std::vector<Ice> mine;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (const auto &c : local) {
+                Ice ic;
+                ic.candidate = std::string(c);
+                ic.mid = c.mid();
+                for (size_t i = 0; i < mids.size(); i++) {
+                    if (mids[i] == ic.mid) {
+                        ic.mline = (int)i;
+                    }
+                }
+                mine.push_back(ic);
+            }
+        }
+        send_candidates(s, mine);
+
+        std::vector<Ice> theirs;
+        for (int i = 0; i < 30 && theirs.empty(); i++) {
+            theirs = poll_candidates(s);
+            if (theirs.empty()) {
+                sleep_ms(1000);
+            }
+        }
+        std::vector<std::string> remote_mids = mids_in_order(answer);
+        std::string bundle = remote_mids.empty() ? "0" : remote_mids.front();
+        for (const auto &c : theirs) {
+            if (c.candidate.find("end-of-candidates") != std::string::npos) {
+                continue;
+            }
+            try {
+                pc->addRemoteCandidate(
+                    rtc::Candidate(c.candidate, c.mid.empty() ? bundle : c.mid));
+            } catch (const std::exception &) {
+                /* One candidate the stack will not take is not the end: the
+                 * others still pair. */
+            }
+        }
+
+        say("connecting");
+
+        /* ---- the stream ---- */
+        PccVideo vid;
+        pcc_video_init(&vid, PCC_SCR_W, PCC_SCR_H);
+
+        Uint32 t0 = SDL_GetTicks();
+        Uint32 last_keepalive = t0, last_input = 0, combo_since = 0;
+        uint32_t seq = 0;
+        int quit = 0;
+
+        while (!quit && !str.gone) {
+            SDL_Event e;
+            while (SDL_PollEvent(&e)) {
+                if (e.type == SDL_QUIT) {
+                    quit = 1;
+                }
+            }
+
+            unsigned mask = pcc_settings_exit_mask(set);
+            if (pcc_combo_held_sdl(ui->pad, mask)) {
+                if (!combo_since) {
+                    combo_since = SDL_GetTicks();
+                } else if (SDL_GetTicks() - combo_since > 1000) {
+                    quit = 1;
+                }
+            } else {
+                combo_since = 0;
+            }
+
+            /* Input at about 60 Hz, which is what the web client sends. */
+            Uint32 now = SDL_GetTicks();
+            if (ch.input && ch.input->isOpen() && str.handshook
+                && now - last_input >= 16) {
+                last_input = now;
+                uint8_t report[38];
+                build_gamepad_report(report, seq++, ui->pad,
+                                     combo_since ? mask : 0);
+                try {
+                    ch.input->send(
+                        reinterpret_cast<const std::byte *>(report),
+                        sizeof report);
+                } catch (const std::exception &) {
+                }
+            }
+
+            if (now - last_keepalive > 30000) {
+                last_keepalive = now;
+                keepalive(s);
+            }
+
+            if (str.frame_ready.exchange(false)) {
+                int32_t lost = 0;
+                ChiakiFfmpegFrame ff =
+                    chiaki_ffmpeg_decoder_pull_frame(&str.dec, &lost);
+                if (ff.frame) {
+                    if (pcc_video_blit(&vid, ff.frame, ui->win) == 0) {
+                        presented++;
+                        pcc_video_flip(ui->win);
+                    }
+                    av_frame_free(&ff.frame);
+                }
+            }
+
+            /* Nothing at all after twenty seconds is a failure, not patience. */
+            if (presented == 0 && SDL_GetTicks() - t0 > 20000) {
+                break;
+            }
+            SDL_Delay(2);
+        }
+
+        pcc_video_fini(&vid);
+        pc->close();
+
+        if (str.audio) {
+            SDL_CloseAudioDevice(str.audio);
+            str.audio = 0;
+        }
+        if (str.opus) {
+            opus_decoder_destroy(str.opus);
+            str.opus = nullptr;
+        }
+        if (str.dec_ready) {
+            chiaki_ffmpeg_decoder_fini(&str.dec);
+            str.dec_ready = 0;
+        }
+
+        Uint32 secs = (SDL_GetTicks() - t0) / 1000;
+        if (presented > 0) {
+            snprintf(status, statussz,
+                     "Stream ended - %d frames in %us", presented, secs);
+        } else if (connected && str.handshook) {
+            snprintf(status, statussz,
+                     "Connected and handshook, but no picture arrived "
+                     "(%llu video packets)",
+                     (unsigned long long)str.video_packets.load());
+        } else if (connected) {
+            snprintf(status, statussz,
+                     "Connected, but the service never started the stream");
+        } else {
+            snprintf(status, statussz,
+                     "Could not reach the server - no path between this "
+                     "console and the service");
+        }
+    } catch (const std::exception &ex) {
+        snprintf(status, statussz, "Streaming stopped: %.120s", ex.what());
+        if (str.dec_ready) {
+            chiaki_ffmpeg_decoder_fini(&str.dec);
+        }
+        if (str.audio) {
+            SDL_CloseAudioDevice(str.audio);
+        }
+        if (str.opus) {
+            opus_decoder_destroy(str.opus);
+        }
+        stop_session(s);
+        return -1;
+    }
+
+    /* Always: a cloud session left running spends the account's play time. */
+    stop_session(s);
+    return presented > 0 ? 0 : -1;
+}

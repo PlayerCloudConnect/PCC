@@ -90,6 +90,24 @@ DIST := dist/PCC
 BUILD := build
 SRCS := $(wildcard src/*.c)
 OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
+
+# The xCloud backend is C++, because libdatachannel is. It is the only C++ in
+# PCC, and it is kept behind a C header so nothing else has to be. The link
+# therefore goes through the C++ driver, which pulls in libc++.
+CXXSRCS := $(wildcard src/*.cpp)
+CXXOBJS := $(patsubst src/%.cpp,$(BUILD)/%.opp,$(CXXSRCS))
+
+# WebRTC, as built by scripts/build-xcloud.sh and patched for this console by
+# scripts/patch-libjuice.py and scripts/patch-libdatachannel.py. Without those
+# patches ICE cannot connect and the SCTP receive path faults; see
+# docs/xcloud.md.
+RTC_BUILD := $(HOME)/pcc-xcloud/build/libdatachannel
+RTC_SRC   := $(HOME)/pcc-xcloud/libdatachannel
+RTC_ARCHIVES := $(RTC_BUILD)/libdatachannel-static.a \
+                $(RTC_BUILD)/deps/usrsctp/usrsctplib/libusrsctp.a \
+                $(RTC_BUILD)/deps/libjuice/libjuice-static.a \
+                $(RTC_BUILD)/deps/libsrtp/libsrtp2.a
+RTC_INC := -I$(RTC_SRC)/include
 FFDEC_OBJ := $(BUILD)/ffmpegdecoder.o
 
 # nayuki's QR encoder (MIT), vendored whole: one C file, no allocation of its
@@ -104,6 +122,10 @@ all: $(ELF)
 $(BUILD)/%.o: src/%.c | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+# .opp rather than .o so the two rules cannot collide on a name.
+$(BUILD)/%.opp: src/%.cpp | $(BUILD)
+	$(CXX) $(CFLAGS) -std=c++17 $(RTC_INC) -c -o $@ $<
+
 # chiaki's ffmpegdecoder.c: third-party, so drop -Werror (keep warnings visible).
 $(FFDEC_OBJ): $(FFDEC_SRC) | $(BUILD)
 	$(CC) $(CFLAGS) -Wno-error -c -o $@ $<
@@ -114,8 +136,12 @@ $(QR_OBJ): $(QR_SRC) | $(BUILD)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(ELF): $(OBJS) $(FFDEC_OBJ) $(QR_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LIBS)
+# Linked with the C++ driver: pcc_xcloud.cpp needs libc++, and the WebRTC
+# archives go inside the same group as everything else so cross-archive
+# references resolve whatever the order.
+$(ELF): $(OBJS) $(CXXOBJS) $(FFDEC_OBJ) $(QR_OBJ) $(RTC_ARCHIVES)
+	$(CXX) $(CFLAGS) -o $@ $(OBJS) $(CXXOBJS) $(FFDEC_OBJ) $(QR_OBJ) \
+	    -Wl,--start-group $(RTC_ARCHIVES) -Wl,--end-group $(LIBS)
 
 clean:
 	rm -f $(ELF)
