@@ -73,7 +73,22 @@ typedef struct pcc_steam {
     IHS_StreamingResult     stream_result;
     uint64_t steam_id;
     IHS_SessionInfo session_info;
+
+    /* ihslib explains itself through its log, and PCC's stdout goes nowhere a
+     * user can read when it is launched from websrv. So warnings and worse are
+     * kept here and drawn on the Steam screen: when a session drops, the
+     * library's own reason is the only thing worth having. */
+#define PCC_STEAM_LOG_LINES 5
+    char log_lines[PCC_STEAM_LOG_LINES][150];
+    int  log_count;
+    char media_note[120];      /* what video/audio were actually negotiated */
 } PccSteam;
+
+/* Forget the kept log lines, before an attempt that will refill them. */
+void pcc_steam_log_clear(PccSteam *st);
+
+/* Line `i` of the kept log, oldest first, or NULL past the end. */
+const char *pcc_steam_log_line(const PccSteam *st, int i);
 
 /* Load or create the device identity and start the client. */
 int  pcc_steam_init(PccSteam *st, ChiakiLog *log, char *status, int status_sz);

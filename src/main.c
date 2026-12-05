@@ -38,7 +38,7 @@
 #include "pcc_steam.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.4.2"
+#define PCC_VERSION "1.4.3"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -865,6 +865,7 @@ int main(void)
                      * and the user types it into Steam. Nothing to enter on
                      * the console. */
                     char pin[16] = { 0 };
+                    pcc_steam_log_clear(&sv.st);
                     pcc_steam_make_pin(pin, sizeof pin);
                     char prompt[200];
                     snprintf(prompt, sizeof prompt,
@@ -881,6 +882,7 @@ int main(void)
                     sv.result = pcc_ui_render(fItem, stm);
                     pcc_notify(stm);
                 } else if (b == BTN_CROSS && sv.st.count > 0) {
+                    pcc_steam_log_clear(&sv.st);
                     pcc_ui_busy(win, titleTx, fItem, "Asking the PC to start streaming...");
                     int ok = pcc_steam_request(&sv.st, sv.sel, &set, 0, NULL,
                                                20000, stm, sizeof stm);
@@ -1180,17 +1182,33 @@ int main(void)
                 }
                 pcc_ui_blit(s, sv.rows[i], x - 180, y);
             }
+            /* Whatever ihslib complained about, in its own words. When a
+             * session drops this is the only account of why, and PCC's stdout
+             * is not readable when it is launched from websrv. */
+            if (fSmall && sv.started) {
+                for (int i = 0; i < PCC_STEAM_LOG_LINES; i++) {
+                    const char *line = pcc_steam_log_line(&sv.st, i);
+                    if (!line || !line[0]) {
+                        break;
+                    }
+                    SDL_Surface *l = pcc_ui_render(fSmall, line);
+                    if (l) {
+                        pcc_ui_blit(s, l, x - 180, 770 + i * 28);
+                        SDL_FreeSurface(l);
+                    }
+                }
+            }
             if (fSmall) {
                 SDL_Surface *note = pcc_ui_render(fSmall,
                     "Pair once per PC: Square shows a PIN to type into Steam > Settings > "
                     "Remote Play > Pair Steam Link.  Streaming opens Big Picture, and decode "
                     "is software, so 720p is the safer setting.");
                 if (note) {
-                    pcc_ui_blit(s, note, x - 180, SCR_H - 190);
+                    pcc_ui_blit(s, note, x - 180, SCR_H - 170);
                     SDL_FreeSurface(note);
                 }
             }
-            pcc_ui_blit(s, sv.result, x - 180, SCR_H - 140);
+            pcc_ui_blit(s, sv.result, x - 180, SCR_H - 120);
         } else if (view == VIEW_HELP) {
             /* Tighter leading than the other text screens: this one is long,
              * and splitting it over two pages would bury the thing people came

@@ -31,6 +31,49 @@ int sceRandomGetRandomNumber(uint8_t *buf, size_t size);
 #define BTN_R1      10
 #define COMBO_MS  1000
 
+/* ----- logging ----------------------------------------------------------- */
+
+/* IHS_LogFunction carries no user pointer, so the sink needs to find its way
+ * back to the PccSteam by itself. One Steam screen exists at a time, so a file
+ * static is honest rather than merely convenient. */
+static PccSteam *g_log_target;
+
+static void steam_log(IHS_LogLevel level, const char *tag, const char *message)
+{
+    printf("[ihs:%s] %s: %s\n", IHS_LogLevelName(level), tag ? tag : "-",
+           message ? message : "");
+
+    /* Fatal, Error and Warn are the useful ones; Info and below are chatter. */
+    if (!g_log_target || level > IHS_LogLevelWarn) {
+        return;
+    }
+    PccSteam *st = g_log_target;
+    int at = st->log_count % PCC_STEAM_LOG_LINES;
+    snprintf(st->log_lines[at], sizeof st->log_lines[at], "%s: %s",
+             tag ? tag : "-", message ? message : "");
+    st->log_count++;
+}
+
+void pcc_steam_log_clear(PccSteam *st)
+{
+    memset(st->log_lines, 0, sizeof st->log_lines);
+    st->log_count = 0;
+    st->media_note[0] = '\0';
+}
+
+const char *pcc_steam_log_line(const PccSteam *st, int i)
+{
+    int have = st->log_count < PCC_STEAM_LOG_LINES ? st->log_count
+                                                   : PCC_STEAM_LOG_LINES;
+    if (i < 0 || i >= have) {
+        return NULL;
+    }
+    /* Oldest first once it has wrapped. */
+    int first = st->log_count <= PCC_STEAM_LOG_LINES
+                ? 0 : st->log_count % PCC_STEAM_LOG_LINES;
+    return st->log_lines[(first + i) % PCC_STEAM_LOG_LINES];
+}
+
 /* ----- identity ---------------------------------------------------------- */
 
 typedef struct steam_file {
@@ -195,7 +238,11 @@ int pcc_steam_init(PccSteam *st, ChiakiLog *log, char *status, int status_sz)
     st->config.secretKey = st->secret;
     st->config.deviceName = st->device_name;
 
+    g_log_target = st;
     st->client = IHS_ClientCreate(&st->config);
+    if (st->client) {
+        IHS_ClientSetLogFunction(st->client, steam_log);
+    }
     if (!st->client) {
         snprintf(status, status_sz, "Steam client could not start");
         IHS_Quit();
@@ -221,6 +268,9 @@ int pcc_steam_init(PccSteam *st, ChiakiLog *log, char *status, int status_sz)
 
 void pcc_steam_fini(PccSteam *st)
 {
+    if (g_log_target == st) {
+        g_log_target = NULL;
+    }
     if (st->client) {
         IHS_ClientStop(st->client);
         IHS_ClientThreadedJoin(st->client);
@@ -386,6 +436,7 @@ int pcc_steam_request(PccSteam *st, int at, const PccSettings *set,
 typedef struct steam_ctx {
     ChiakiLog *log;
     const PccSettings *set;
+    PccSteam *owner;           /* for media_note; may not be NULL */
 
     ChiakiFfmpegDecoder dec;
     int dec_ready;
@@ -441,15 +492,24 @@ static int video_start(IHS_Session *session, const IHS_StreamVideoConfig *config
                         ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
     if (config->codec != IHS_StreamVideoCodecH264
         && config->codec != IHS_StreamVideoCodecHEVC) {
-        printf("[PCC] steam: unsupported video codec %d\n", (int)config->codec);
+        /* Nothing to decode this with, so the session cannot go on. Record it
+         * where the user will see it rather than only on stdout. */
+        snprintf(c->owner->media_note, sizeof c->owner->media_note,
+                 "video codec %d is not H264 or HEVC", (int)config->codec);
+        printf("[PCC] steam: %s\n", c->owner->media_note);
         return -1;
     }
     printf("[PCC] steam: video %ux%u %s\n", config->width, config->height,
            codec == CHIAKI_CODEC_H265 ? "HEVC" : "H264");
+    snprintf(c->owner->media_note, sizeof c->owner->media_note,
+             "video %ux%u %s", config->width, config->height,
+             codec == CHIAKI_CODEC_H265 ? "HEVC" : "H264");
 
     if (chiaki_ffmpeg_decoder_init(&c->dec, c->log, codec,
                                    (unsigned int)c->set->fps, NULL, NULL,
                                    steam_frame_available, c) != CHIAKI_ERR_SUCCESS) {
+        snprintf(c->owner->media_note, sizeof c->owner->media_note,
+                 "video decoder would not start");
         printf("[PCC] steam: decoder init failed\n");
         return -1;
     }
@@ -498,17 +558,20 @@ static int audio_start(IHS_Session *session, const IHS_StreamAudioConfig *config
     (void)session;
     SteamCtx *c = context;
 
+    /* A codec we cannot play is not worth losing the picture over: say so and
+      * run the stream silently. audio_submit drops frames while opus is NULL. */
     if (config->codec != IHS_StreamAudioCodecOpus) {
-        printf("[PCC] steam: unsupported audio codec %d\n", (int)config->codec);
-        return -1;
+        printf("[PCC] steam: audio codec %d is not Opus - no sound\n",
+               (int)config->codec);
+        return 0;
     }
     int err = 0;
     c->channels = (int)config->channels;
     c->opus = opus_decoder_create((opus_int32)config->frequency, c->channels, &err);
     if (!c->opus || err != OPUS_OK) {
-        printf("[PCC] steam: opus_decoder_create failed (%d)\n", err);
+        printf("[PCC] steam: opus_decoder_create failed (%d) - no sound\n", err);
         c->opus = NULL;
-        return -1;
+        return 0;
     }
 
     SDL_AudioSpec want;
@@ -520,10 +583,11 @@ static int audio_start(IHS_Session *session, const IHS_StreamAudioConfig *config
     want.callback = NULL;        /* queued, like the Remote Play path */
     c->audio = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
     if (!c->audio) {
-        printf("[PCC] steam: SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+        printf("[PCC] steam: SDL_OpenAudioDevice failed: %s - no sound\n",
+               SDL_GetError());
         opus_decoder_destroy(c->opus);
         c->opus = NULL;
-        return -1;
+        return 0;
     }
     SDL_PauseAudioDevice(c->audio, 0);
     printf("[PCC] steam: audio %u ch @ %u Hz\n", config->channels, config->frequency);
@@ -535,7 +599,7 @@ static int audio_submit(IHS_Session *session, IHS_Buffer *data, void *context)
     (void)session;
     SteamCtx *c = context;
     if (!c->opus || !c->audio) {
-        return -1;
+        return 0;       /* running without sound; dropping is not an error */
     }
     /* 120 ms at 48 kHz is the largest Opus frame, per channel. */
     static int16_t pcm[5760 * 2];
@@ -601,6 +665,8 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
     memset(&ctx, 0, sizeof ctx);
     ctx.log = st->log;
     ctx.set = set;
+    ctx.owner = st;
+    pcc_steam_log_clear(st);
 
     IHS_Session *session = IHS_SessionCreate(&st->config, &st->session_info);
     if (!session) {
@@ -611,6 +677,10 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
     /* Unlike the client callbacks above, these may stay on this stack: ihslib
      * holds their addresses, and this frame outlives the session - it is
      * destroyed below, before we return. */
+    /* The library's account of why a session ends is the whole point of
+      * keeping these lines. */
+    IHS_SessionSetLogFunction(session, steam_log);
+
     IHS_StreamSessionCallbacks sc;
     memset(&sc, 0, sizeof sc);
     sc.configuring = sess_configuring;
@@ -725,7 +795,14 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
         return -1;
     }
     if (!ctx.connected) {
-        snprintf(status, status_sz, "Stream ended before it connected");
+        snprintf(status, status_sz, "Stream ended before it connected%s%s",
+                 st->media_note[0] ? " - " : "", st->media_note);
+        return -1;
+    }
+    if (presented == 0) {
+        snprintf(status, status_sz,
+                 "Connected, then dropped with no picture%s%s",
+                 st->media_note[0] ? " - " : "", st->media_note);
         return -1;
     }
     snprintf(status, status_sz, "Stream ended - %ld frames in %02u:%02u",
