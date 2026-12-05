@@ -142,16 +142,47 @@ queue still faults. What is left is not a parameter.
 
 ## What is left, in order of appeal
 
-1. **Compare against ProsperoLight** (BlackBearReloaded), which is where
-   psbox's struct layouts came from. If it runs as a payload rather than a
-   native app, it settles the structural question outright and is worth more
-   than any further parameter sweep here.
-2. **Build PCC as a native app** rather than a payload, as psbox is: its own
-   process, started by the system loader from a `PPSAxxxxx` folder. That is a
-   change to how the whole project is built and launched, not a decode change,
-   and it would want deciding on its own merits — it also affects the deploy
-   pipeline, the launcher and the store packaging.
-3. **Keep software decode and lower the target.** 720p60, or 1080p30, or H.264
+### What ProsperoLight showed
+
+ProsperoLight (now under `BlackBearRevived`, where the research repo lives too
+— the old `BlackBearReloaded` URL 404s) is where psbox's struct layouts came
+from, and it is **a native app, not a payload**: its README says to take
+`PPSA99002.zip` from Releases and copy the `PPSA99002/` folder to
+`/data/homebrew/`, with "a console with a compatible homebrew environment and
+title loader already configured". `make` produces `dist/PPSA99002/` holding
+`eboot.bin`, `sce_module/libc.prx` and the `sce_sys/` set.
+
+The important part: **it is built with the same ps5-payload-dev SDK PCC uses.**
+It downloads that SDK into `.deps/native/` and compiles with LLVM 18. So the
+difference between PCC and the implementations that work is not the toolchain
+or the libraries — it is only what the build emits and how it is launched: an
+ELF injected over elfldr, versus an `eboot.bin` in a `PPSAxxxxx` folder started
+by a title loader. ProsperoLight is a working template for the second, on our
+own toolchain. (It is a Moonlight client, so it is also a reference for
+streaming a PC, separately from decode.)
+
+The research repo's docs confirm the parameters here were right rather than
+wrong: query every size at runtime, align up to 16 KiB, create the decoder at
+pipeline depth one, and a lifecycle order matching the probe's. It says nothing
+about process type, authid, sysmodule loading or symbol resolution, and never
+mentions `AllocateComputeQueue` failing — so it does not state that a payload
+cannot do this. But two of its notes point the same way as the fault does:
+"Keep the decoder and presenter in one process", and "A raw direct-memory
+offset from one process was not a usable mapping handle in another process."
+
+**So: not proven impossible from a payload, but every implementation that works
+is a native app, and nothing left to vary in the payload has helped.**
+
+### Options
+
+1. **Build PCC as a native app**, as psbox and ProsperoLight both are: its own
+   process, an `eboot.bin` in a `PPSAxxxxx` folder, started by a title loader.
+   ProsperoLight is a template for doing it on the SDK PCC already uses. This
+   is the only route with evidence behind it. It is not a decode change: it
+   touches the link step, the packaging, the launcher and the deploy pipeline
+   (`tools/pccput` and `scripts/deploy.py` push to `/data/homebrew/PCC/`
+   today), so it wants deciding on its own merits.
+2. **Keep software decode and lower the target.** 720p60, or 1080p30, or H.264
    instead of HEVC. Already available in PCC's Settings and costs nothing.
 
 Runs 1-14 are in `tools/vdecprobe`'s header comment, in order, so the next
