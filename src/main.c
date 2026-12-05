@@ -36,7 +36,7 @@
 #include "pcc_caps.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.2.0"
+#define PCC_VERSION "1.2.1"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {

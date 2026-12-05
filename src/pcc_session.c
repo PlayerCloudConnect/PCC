@@ -215,17 +215,19 @@ static void build_connect_info(const PccHost *host, const PccHostEntry *reg,
     memcpy(info->regist_key, reg->rh.rp_regist_key, sizeof info->regist_key);
     memcpy(info->morning, reg->rh.rp_key, sizeof info->morning);
 
-    /* The Settings screen limits what can be chosen, but it is limited by the
-     * most capable console in the registry. Streaming the PS4 in a mixed
-     * household still has to come down to what a PS4 does: 720p, H264.
-     * chiaki will not do this for us - it sends whatever profile it is given
-     * and leaves the host to refuse or downgrade. */
+    /* Settings is limited by the most capable console in the registry, so in a
+     * mixed household an individual stream may still be aimed at something
+     * lesser. A PS4 is H264 whichever model it is, so ask for that from the
+     * start rather than having the host correct us mid-connect.
+     *
+     * Resolution is left alone on purpose: a PS4 Pro streams 1080p and only
+     * the base PS4 does not, and discovery cannot tell which this is - the
+     * server type arrives in the ctrl response. chiaki handles that for us,
+     * dropping a base PS4 to 720p while keeping the frame rate, which is why
+     * video_profile_auto_downgrade is on below. */
     int res = set->res;
     int codec = set->codec;
     if (!host->is_ps5) {
-        if (res > 720) {
-            res = 720;
-        }
         codec = 0;
     }
 

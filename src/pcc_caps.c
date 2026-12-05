@@ -94,14 +94,19 @@ void pcc_limits_build(PccLimits *l, const PccDisplayCaps *d, int host_kind)
     }
 
     if (host_kind == PCC_HOST_PS4) {
-        /* Remote Play to a PS4 is 720p H264, Pro included. chiaki will happily
-         * ask for more and let the host downgrade; saying so up front is
-         * kinder than a stream that quietly drops to something else. */
-        if (l->max_res > 720) {
-            l->max_res = 720;
-        }
+        /* PS4 Remote Play is H264 only, for the Pro as well as the base
+         * console: chiaki downgrades the codec for server types 0 and 1 once
+         * the ctrl response reports which it is talking to.
+         *
+         * Resolution is deliberately NOT capped here. Only the BASE PS4 is
+         * held to 720p - the Pro does 1080p - and discovery cannot tell them
+         * apart, because the server type only arrives mid-connect. Capping at
+         * 720p would quietly deny a Pro owner the 1080p they are entitled to,
+         * so leave 1080p on offer and let chiaki auto-downgrade a base PS4;
+         * it drops the resolution and keeps the frame rate. */
         l->allow_h265 = 0;
-        snprintf(host_note, sizeof host_note, "PS4 host: 720p H264 only");
+        snprintf(host_note, sizeof host_note,
+                 "PS4 host: H264 only (base PS4 drops to 720p)");
     }
 
     if (disp_note[0] && host_note[0]) {

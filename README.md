@@ -66,7 +66,7 @@ Three problems this solves, and why streaming is the right shape for each:
 
 Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
 consoles on the LAN, pairs with them, and streams live video + audio with full
-controller feedback. Current version: **1.2.0**.
+controller feedback. Current version: **1.2.1**.
 
 | Done | |
 |---|---|
@@ -138,12 +138,13 @@ what your gear can actually deliver. Two things narrow it:
   the console, so it cannot be trusted for this. A 720p panel caps the list at
   720p; a 4K one unlocks nothing, because PCC's window is 1080p and that is the
   most Remote Play carries.
-- **The host console.** Remote Play to a PS4 is 720p H264; 1080p and HEVC are
-  PS5. chiaki does not enforce this - it sends whatever profile it is given and
-  lets the host refuse or downgrade - so PCC applies it. A PS4-only registry
-  caps the Settings list; in a mixed household the list follows your most
-  capable console and each stream is still brought down to what that host can
-  do.
+- **The host console.** HEVC is PS5 only: a PS4 host is H264 whichever model
+  it is, so PCC asks for H264 from the start rather than being corrected
+  mid-connect. Resolution is left on offer, because a PS4 **Pro** does stream
+  1080p and only the base PS4 is held to 720p - and discovery cannot tell them
+  apart, since the server type arrives later in the ctrl response. chiaki
+  handles that case itself, dropping a base PS4 to 720p and keeping the frame
+  rate, which is why `video_profile_auto_downgrade` is on.
 
 The bottom of the Settings screen always states the ceiling and what is causing
 it, so a missing option reads as a limit rather than a bug. A stored profile
