@@ -61,6 +61,17 @@ long pcc_secret_read(const char *name, void *out, size_t outsz);
 /* Remove it. Returns 1 if something was deleted. */
 int pcc_secret_delete(const char *name);
 
+/* Re-encrypt every old-format file with a derived key, then remove the key
+ * file they shared. Call it once at startup, before anything reads a
+ * credential.
+ *
+ * This exists because of a bug worth not repeating: the first version
+ * re-encrypted each file as it was read and deleted the key file there and
+ * then. The key was SHARED, so the first credential to migrate destroyed
+ * every other old-format file on the console. Whatever deletes that key has
+ * to know about all of them at once, which a read of one file cannot. */
+void pcc_secret_migrate_all(void);
+
 /* Move a plaintext file in from the old location: reads `old_path`, stores it
  * under `name`, and deletes the original only once the new copy reads back
  * correctly. Returns 1 if a migration happened.

@@ -245,7 +245,18 @@ long pcc_secret_read(const char *name, void *out, size_t outsz)
     }
 
     uint8_t key[KEY_LEN];
-    if (legacy ? (legacy_key(key) != 0) : (derive_key(salt, key) != 0)) {
+    if (legacy && legacy_key(key) != 0) {
+        /* An old-format file with no key file left is unrecoverable - there is
+         * nothing that can ever decrypt it. Remove it rather than leave a
+         * credential-shaped file sitting where websrv will serve it, and let
+         * the caller treat it as absent so the user is asked to sign in. */
+        printf("[PCC] secret: %s is from the old scheme and its key is gone - "
+               "removing it; this sign-in needs doing again\n", path);
+        unlink(path);
+        free(cipher);
+        return -1;
+    }
+    if (!legacy && derive_key(salt, key) != 0) {
         free(cipher);
         return -1;
     }
@@ -283,17 +294,55 @@ long pcc_secret_read(const char *name, void *out, size_t outsz)
         return -1;
     }
 
-    /* An old-format file is rewritten the moment it is read, so the key file
-     * it depended on can go. Written before returning, so a crash later does
-     * not leave it half-migrated. */
+    /* An old-format file is rewritten the moment it is read - but the key
+     * file is NOT deleted here, because it is shared with every other
+     * old-format file and deleting it on the first migration destroyed the
+     * rest. pcc_secret_migrate_all() does that, once it has dealt with all of
+     * them. */
     if (legacy) {
         printf("[PCC] secret: re-encrypting %s with a derived key\n", name);
-        if (pcc_secret_write(name, out, (size_t)total) == 0) {
-            /* Only once something of ours no longer needs it. */
-            unlink(LEGACY_KEY_PATH);
-        }
+        pcc_secret_write(name, out, (size_t)total);
     }
     return total;
+}
+
+/* Every credential PCC keeps. The list lives here so the migration cannot
+ * miss one - a missed name means a file that becomes unreadable the moment
+ * the shared key goes. */
+static const char *ALL_SECRETS[] = { "xbox", "steam", "hosts", "npsso" };
+
+void pcc_secret_migrate_all(void)
+{
+    if (access(LEGACY_KEY_PATH, F_OK) != 0) {
+        return;   /* nothing from the old scheme */
+    }
+
+    static uint8_t buf[65536];
+    int outstanding = 0;
+
+    for (size_t i = 0; i < sizeof ALL_SECRETS / sizeof ALL_SECRETS[0]; i++) {
+        const char *name = ALL_SECRETS[i];
+        char path[256];
+        path_for(name, path, sizeof path);
+        if (access(path, F_OK) != 0) {
+            continue;
+        }
+        /* Reading an old-format file re-encrypts it, as above. A failure here
+         * is a file that cannot be recovered - count it, and keep the key so
+         * at least nothing else is lost. */
+        long got = pcc_secret_read(name, buf, sizeof buf);
+        if (got <= 0) {
+            printf("[PCC] secret: %s could not be read - leaving the key "
+                   "file in place\n", name);
+            outstanding++;
+        }
+    }
+
+    if (outstanding == 0) {
+        unlink(LEGACY_KEY_PATH);
+        printf("[PCC] secret: every credential now uses a derived key; the "
+               "stored key file is gone\n");
+    }
 }
 
 int pcc_secret_delete(const char *name)

@@ -31,6 +31,7 @@
 #include "pcc_discovery.h"
 #include "pcc_regist.h"
 #include "pcc_session.h"
+#include "pcc_secret.h"
 #include "pcc_settings.h"
 #include "pcc_hosts.h"
 #include "pcc_caps.h"
@@ -42,7 +43,7 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.9.1"
+#define PCC_VERSION "1.9.2"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -753,6 +754,9 @@ int main(void)
     xv.mu = SDL_CreateMutex();
     xv.stored = xc_auth_have_stored();
     pcc_store_init(&xv.store);
+    /* Before anything reads a credential: move every old-format file to a
+     * derived key while the shared key file is still there. */
+    pcc_secret_migrate_all();
     int setSel = 0;
     int settings_dirty = 0;
 
