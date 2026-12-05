@@ -31,4 +31,6 @@ Thumbs.db
 tools/*/*.elf
 cloudcache/
 npsso.txt
+# the Xbox refresh token, kept so a sign-in survives into the next run
+xbox.dat
 steam.dat

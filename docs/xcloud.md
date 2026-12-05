@@ -28,6 +28,7 @@ xCloud is protocol plumbing already extracted from psbox.
 | SDP produced | H.264 recv-only track, DTLS fingerprint, SCTP data-channel section |
 | HTTPS to Microsoft | **works, verified** — needs the shipped CA bundle |
 | Sign-in chain | **works, verified on-console** — all five steps, and the gsToken is authorised |
+| Session protocol | written and building (`tools/xcloudprobe/session.cpp`), **not yet run** |
 
 That libdatachannel cross-compiled for the PS5 untouched was the part expected
 to fight, and it did not. Note this is PCC's first C++ dependency; the SDK's
@@ -128,16 +129,63 @@ code was being sent. Microsoft's `device_code` is an opaque blob, not the short
 user-facing code — size the buffer in kilobytes, and print the length when
 something looks like a refusal.
 
+## One sign-in, then none
+
+The device-code flow is fine for proving a chain works and miserable to
+develop against: every run wants a code typed within fifteen minutes, and a
+code that expires unentered looks like a refusal in the log.
+
+So `xcauth.c` keeps the **refresh token** at `/data/homebrew/PCC/xbox.dat`
+(mode 0600, gitignored, never printed) and trades it for a fresh access token
+on the next run. A stored token that no longer works falls back to the device
+code by itself, so nothing needs resetting by hand. It is also what PCC will
+need anyway — nobody wants to re-sign-in to play a game.
+
+The sign-in chain now lives in `xcauth.c` rather than inside `authprobe`,
+because two probes needed it and two copies of an auth chain drift apart.
+
+## The session probe
+
+`tools/xcloudprobe/session.cpp` does everything between the two proven halves
+and counts what arrives:
+
+| | |
+|---|---|
+| 1 | `GET /v2/titles` — something the account can stream |
+| 2 | `POST /v5/sessions/cloud/play` — ask for a session |
+| 3 | `GET {session}/state` — wait for a server (up to 3 minutes) |
+| 4 | `POST {session}/connect` — with a console-transfer token |
+| 5 | `POST {session}/sdp` — the offer, plus the channel-version configuration |
+| 6 | `GET {session}/sdp` — the answer, inside `exchangeResponse` |
+| 7 | `POST`/`GET {session}/ice` — candidates both ways |
+| 8 | `Handshake` on the `message` channel, then the web client's config sequence |
+| 9 | count H.264 RTP on the video track |
+
+Two things it does deliberately. It **deletes the session on every exit path**,
+because a cloud session left running spends the account's play time, which on
+the free tier is a real cost. And it sets **no media handler** on the video
+track: raw RTP is all that is needed to answer "does video arrive", and a
+depacketizer would add a second thing that could be wrong.
+
+The console-transfer token at step 4 is a separate token from the sign-in one
+and comes from a different host: it is a Passport *purpose* scope
+(`PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN`), and those are issued by
+`login.live.com` even for an account that signed in through the v2.0 endpoint.
+Sending it to the v2.0 token endpoint gets it refused.
+
+**Status: built, not yet run** — it needs one sign-in at the console.
+
 ## Next
 
-1. **The session dance**: `/v5/sessions/cloud/play`, poll state, connect, then
-   the SDP and ICE exchange over HTTPS, keepalive every 30 s.
-2. **The JSON handshake** on the `message` channel, then the H.264 jitter
-   buffer, then the 38-byte input reports.
-3. **A device-code screen** and a title list in the UI.
+1. **Run the session probe** and read what it says.
+2. **The H.264 jitter buffer**: libdatachannel's depacketizer hands over frames
+   with holes, so psbox wrote its own and PCC needs the same.
+3. **The 38-byte input reports** for the controller.
+4. **A device-code screen** and a title list in the UI.
 
-Nothing in the auth chain is research now; what remains is the session protocol
-and the video path.
+One thing left out of the probe on purpose: psbox decodes **Teredo** candidates
+(IPv6-wrapped IPv4) and synthesises extra host candidates from them. If ICE
+fails to connect, that is the first place to look.
 
 ## What comes after the transport
 

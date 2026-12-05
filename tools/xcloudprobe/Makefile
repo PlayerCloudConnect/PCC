@@ -38,12 +38,13 @@ LDLIBS := -Wl,--start-group \
 
 HTTPS_ELF := httpsprobe.elf
 AUTH_ELF  := authprobe.elf
+SESS_ELF  := sessionprobe.elf
 
 # The auth chain's own dependencies: libcurl and the TLS stack, with the
 # transitive set pulled from pkg-config exactly as PCC's own Makefile does.
 CURL_LIBS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --static --libs libcurl openssl)
 
-all: $(ELF) $(HTTPS_ELF) $(AUTH_ELF)
+all: $(ELF) $(HTTPS_ELF) $(AUTH_ELF) $(SESS_ELF)
 
 $(ELF): main.cpp
 	$(CXX) $(CXXFLAGS) -o $@ $^ -L$(SDK_HB)/lib $(LDLIBS)
@@ -57,14 +58,35 @@ $(HTTPS_ELF): https.c
 	    -Wl,--end-group
 
 # The sign-in chain: curl for the four services, json-c for their bodies.
-$(AUTH_ELF): auth.c
-	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -o $@ $^ \
+# xcauth.c is shared with sessionprobe - one implementation of the chain, not
+# two that can drift apart.
+$(AUTH_ELF): auth.c xcauth.c xcauth.h
+	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -o $@ auth.c xcauth.c \
 	    -L$(SDK_HB)/lib -Wl,--start-group $(CURL_LIBS) -ljson-c \
 	    -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl \
-	    -Wl,--end-group
+	    -lSceRandom -Wl,--end-group
+
+# The session probe needs both halves: the auth chain's HTTP and JSON, and the
+# whole WebRTC stack. C++ because libdatachannel is, with the one C file
+# compiled separately and linked in.
+build/xcauth.o: xcauth.c xcauth.h
+	mkdir -p build
+	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -c -o $@ xcauth.c
+
+$(SESS_ELF): session.cpp build/xcauth.o xcauth.h
+	$(CXX) $(CXXFLAGS) -o $@ session.cpp build/xcauth.o \
+	    -L$(SDK_HB)/lib -Wl,--start-group $(CURL_LIBS) -ljson-c \
+	    $(RTC_BUILD)/libdatachannel-static.a \
+	    $(RTC_BUILD)/deps/usrsctp/usrsctplib/libusrsctp.a \
+	    $(RTC_BUILD)/deps/libjuice/libjuice-static.a \
+	    $(RTC_BUILD)/deps/libsrtp/libsrtp2.a \
+	    -lssl -lcrypto -pthread -lm \
+	    -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl \
+	    -lSceRandom -Wl,--end-group
 
 clean:
-	rm -f $(ELF) $(HTTPS_ELF) $(AUTH_ELF)
+	rm -f $(ELF) $(HTTPS_ELF) $(AUTH_ELF) $(SESS_ELF)
+	rm -rf build
 
 run: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)

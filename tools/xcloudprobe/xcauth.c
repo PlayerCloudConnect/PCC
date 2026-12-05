@@ -1,0 +1,635 @@
+/* xcauth - see xcauth.h. The sign-in chain is four services in sequence:
+ *
+ *   1. Microsoft device code   login.microsoftonline.com  -> an access token
+ *   2. Xbox Live user token    user.auth.xboxlive.com     -> a user token + hash
+ *   3. XSTS for xCloud         xsts.auth.xboxlive.com     -> an XSTS token
+ *   4. GSSV login              xgpuweb.gssv-play-prod...  -> a gsToken + regions
+ *
+ * Signing in is the user's own doing: we print a short code, they enter it at
+ * microsoft.com/link, and nothing happens until they do. The refresh token
+ * that comes back is kept so the next run needs none of that.
+ *
+ * Protocol constants come from RafaelNGP/psbox-cloud-gaming's own notes on
+ * what the xbox.com web client sends. The client id is a public OAuth client
+ * of play.xbox.com, so there is no registration involved.
+ */
+#include "xcauth.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <curl/curl.h>
+
+#define MSA_SCOPE_FORM "xboxlive.signin+openid+profile+offline_access"
+#define DEVICECODE_URL "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode"
+#define TOKEN_URL      "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+
+/* The console-transfer token is a Passport "purpose" scope, and those are
+ * issued by login.live.com even for an account that signed in through the
+ * v2.0 endpoint. Sending it to the v2.0 token endpoint gets it refused. */
+#define LEGACY_TOKEN_URL "https://login.live.com/oauth20_token.srf"
+#define TRANSFER_SCOPE \
+    "service::http://Passport.NET/purpose::PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN"
+
+#define XBL_USER_URL   "https://user.auth.xboxlive.com/user/authenticate"
+#define XSTS_URL       "https://xsts.auth.xboxlive.com/xsts/authorize"
+#define RP_GSSV        "http://gssv.xboxlive.com/"
+#define GSSV_LOGIN_URL "https://" XC_OFFERING ".gssv-play-prod.xboxlive.com/v2/login/user"
+
+/* libSceRandom, declared by hand: the SDK ships the import library but no
+ * header. Session and message ids want real randomness, not the clock. */
+int sceRandomGetRandomNumber(uint8_t *buf, size_t size);
+
+/* ----- HTTP -------------------------------------------------------------- */
+
+static size_t collect(char *ptr, size_t size, size_t nmemb, void *user)
+{
+    XcBuf *b = user;
+    size_t n = size * nmemb;
+    char *p = realloc(b->data, b->len + n + 1);
+    if (!p) {
+        return 0;
+    }
+    b->data = p;
+    memcpy(b->data + b->len, ptr, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+    return n;
+}
+
+void xc_buf_free(XcBuf *b)
+{
+    free(b->data);
+    b->data = NULL;
+    b->len = 0;
+}
+
+long xc_http(const char *method, const char *url, const char *ctype,
+             const char *body, const char *bearer, XcBuf *out)
+{
+    CURL *c = curl_easy_init();
+    if (!c) {
+        return 0;
+    }
+    struct curl_slist *hdrs = NULL;
+    hdrs = curl_slist_append(hdrs, "Accept: application/json");
+    hdrs = curl_slist_append(hdrs, "x-xbl-contract-version: 1");
+    if (ctype) {
+        char ct[128];
+        snprintf(ct, sizeof ct, "Content-Type: %s", ctype);
+        hdrs = curl_slist_append(hdrs, ct);
+    }
+    /* On the stack would do, but these are JWTs: keep it off the stack so a
+     * long one cannot overrun it. */
+    static char auth[XC_TOKEN_MAX + 64];
+    if (bearer) {
+        snprintf(auth, sizeof auth, "Authorization: Bearer %s", bearer);
+        hdrs = curl_slist_append(hdrs, auth);
+    }
+
+    char err[CURL_ERROR_SIZE];
+    err[0] = '\0';
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, method);
+    if (body) {
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
+    }
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, collect);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
+    curl_easy_setopt(c, CURLOPT_CAINFO, XC_CA_BUNDLE);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, err);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "PCC/1.5 (PS5 homebrew)");
+
+    CURLcode rc = curl_easy_perform(c);
+    long status = 0;
+    if (rc == CURLE_OK) {
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    } else {
+        printf("  transport error: %s%s%s\n", curl_easy_strerror(rc),
+               err[0] ? " - " : "", err[0] ? err : "");
+    }
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(c);
+    return status;
+}
+
+long xc_gssv(const char *method, const char *url, const char *gstoken,
+             const char *body, XcBuf *out)
+{
+    CURL *c = curl_easy_init();
+    if (!c) {
+        return 0;
+    }
+    struct curl_slist *hdrs = NULL;
+    hdrs = curl_slist_append(hdrs, "Accept: application/json");
+    hdrs = curl_slist_append(hdrs, "x-gssv-client: XboxComBrowser");
+
+    static char dev[2048];
+    snprintf(dev, sizeof dev, "X-MS-Device-Info: %s", xc_device_info());
+    hdrs = curl_slist_append(hdrs, dev);
+
+    static char auth[XC_TOKEN_MAX + 64];
+    snprintf(auth, sizeof auth, "Authorization: Bearer %s", gstoken);
+    hdrs = curl_slist_append(hdrs, auth);
+
+    /* The service wants a content type on every POST, body or not. */
+    if (body || strcmp(method, "POST") == 0) {
+        hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
+    }
+
+    char err[CURL_ERROR_SIZE];
+    err[0] = '\0';
+    curl_easy_setopt(c, CURLOPT_URL, url);
+    curl_easy_setopt(c, CURLOPT_CUSTOMREQUEST, method);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDS, body ? body : "");
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, collect);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
+    curl_easy_setopt(c, CURLOPT_CAINFO, XC_CA_BUNDLE);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, err);
+    curl_easy_setopt(c, CURLOPT_USERAGENT, "PCC/1.5 (PS5 homebrew)");
+
+    CURLcode rc = curl_easy_perform(c);
+    long status = 0;
+    if (rc == CURLE_OK) {
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    } else {
+        printf("  transport error: %s%s%s\n", curl_easy_strerror(rc),
+               err[0] ? " - " : "", err[0] ? err : "");
+    }
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(c);
+    return status;
+}
+
+/* ----- JSON -------------------------------------------------------------- */
+
+int xc_jstr(struct json_object *o, const char *key, char *out, size_t outsz)
+{
+    struct json_object *v = NULL;
+    if (o && json_object_object_get_ex(o, key, &v) && v
+        && json_object_get_type(v) == json_type_string) {
+        snprintf(out, outsz, "%s", json_object_get_string(v));
+        return 1;
+    }
+    if (outsz) {
+        out[0] = '\0';
+    }
+    return 0;
+}
+
+int xc_jint(struct json_object *o, const char *key, int dflt)
+{
+    struct json_object *v = NULL;
+    if (o && json_object_object_get_ex(o, key, &v) && v) {
+        return json_object_get_int(v);
+    }
+    return dflt;
+}
+
+int xc_jbool(struct json_object *o, const char *key)
+{
+    struct json_object *v = NULL;
+    return o && json_object_object_get_ex(o, key, &v) && v
+           && json_object_get_boolean(v);
+}
+
+struct json_object *xc_jobj(struct json_object *o, const char *key)
+{
+    struct json_object *v = NULL;
+    if (o && json_object_object_get_ex(o, key, &v)) {
+        return v;
+    }
+    return NULL;
+}
+
+/* ----- odds and ends ----------------------------------------------------- */
+
+void xc_uuid4(char out[37])
+{
+    uint8_t b[16];
+    if (sceRandomGetRandomNumber(b, sizeof b) != 0) {
+        /* Should not happen. Mixed rather than straight from the clock so two
+         * ids made in the same second still differ. */
+        uint64_t seed = (uint64_t)time(NULL) ^ (uint64_t)(uintptr_t)out;
+        for (size_t i = 0; i < sizeof b; i++) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            b[i] = (uint8_t)(seed >> 33);
+        }
+    }
+    b[6] = (uint8_t)((b[6] & 0x0f) | 0x40);  /* version 4 */
+    b[8] = (uint8_t)((b[8] & 0x3f) | 0x80);  /* variant 1 */
+    snprintf(out, 37,
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+             b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+const char *xc_device_info(void)
+{
+    /* What the Windows Xbox app sends. The service picks the stream resolution
+     * from this, and a desktop with a 1080p display is what gets 1080p - which
+     * is also what this console's display actually is. */
+    return "{\"appInfo\":{\"env\":{"
+           "\"clientAppId\":\"play.xbox.com\","
+           "\"clientAppType\":\"browser\","
+           "\"clientAppVersion\":\"26.1.97\","
+           "\"clientSdkVersion\":\"10.3.7\","
+           "\"httpEnvironment\":\"prod\","
+           "\"sdkInstallId\":\"\"}},"
+           "\"dev\":{"
+           "\"hw\":{\"make\":\"Microsoft\",\"model\":\"Surface Pro\",\"sdktype\":\"web\"},"
+           "\"os\":{\"name\":\"Windows 11\",\"ver\":\"22631.2715\",\"platform\":\"desktop\"},"
+           "\"displayInfo\":{"
+           "\"dimensions\":{\"widthInPixels\":1920,\"heightInPixels\":1080},"
+           "\"pixelDensity\":{\"dpiX\":1,\"dpiY\":1}}}}";
+}
+
+/* ----- the stored refresh token ------------------------------------------ */
+
+static int store_load(char *out, size_t outsz)
+{
+    FILE *f = fopen(XC_TOKEN_STORE, "rb");
+    if (!f) {
+        return 0;
+    }
+    size_t n = fread(out, 1, outsz - 1, f);
+    fclose(f);
+    out[n] = '\0';
+    /* Trailing newline from anything that touched it by hand. */
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) {
+        out[--n] = '\0';
+    }
+    return n > 0;
+}
+
+static void store_save(const char *refresh)
+{
+    /* 0600: it is a credential, and the only copy. O_TRUNC rather than a
+     * rename because /data is the console's own filesystem and there is
+     * nothing else writing this file. */
+    int fd = open(XC_TOKEN_STORE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        printf("  (could not keep the sign-in: %s)\n", strerror(errno));
+        return;
+    }
+    size_t len = strlen(refresh);
+    if (write(fd, refresh, len) != (ssize_t)len) {
+        printf("  (could not keep the sign-in: short write)\n");
+    }
+    close(fd);
+}
+
+/* ----- step 1+2: an MSA access token ------------------------------------- */
+
+/* Trades the stored refresh token for a fresh access token. Returns 1 on
+ * success; 0 means sign in again (the token was revoked, or expired after
+ * ninety days of not being used). */
+static int msa_refresh(const char *refresh, const char *scope_form,
+                       const char *url, char *access, size_t accesssz,
+                       char *new_refresh, size_t new_refreshsz,
+                       const char *tag)
+{
+    static char body[12288];
+    snprintf(body, sizeof body,
+             "client_id=%s&grant_type=refresh_token&refresh_token=%s&scope=%s",
+             XC_MSA_CLIENT_ID, refresh, scope_form);
+
+    XcBuf b = { 0 };
+    long st = xc_http("POST", url, "application/x-www-form-urlencoded", body,
+                      NULL, &b);
+    struct json_object *j = b.data ? json_tokener_parse(b.data) : NULL;
+    int ok = 0;
+    if (st == 200 && j && xc_jstr(j, "access_token", access, accesssz)) {
+        ok = 1;
+        if (new_refresh) {
+            /* Legacy login.live.com rotates it; the v2.0 endpoint does not,
+             * so an empty one here means keep the one we have. */
+            char rolled[8192];
+            if (xc_jstr(j, "refresh_token", rolled, sizeof rolled) && rolled[0]) {
+                snprintf(new_refresh, new_refreshsz, "%s", rolled);
+            }
+        }
+    } else if (j) {
+        char e[128];
+        xc_jstr(j, "error", e, sizeof e);
+        printf("[%s]   stored sign-in no longer works (%s)\n", tag,
+               e[0] ? e : "no reason given");
+    }
+    if (j) json_object_put(j);
+    xc_buf_free(&b);
+    return ok;
+}
+
+/* The device-code flow. Prints the code and waits for the user. */
+static int msa_device_code(char *access, size_t accesssz,
+                           char *refresh, size_t refreshsz, const char *tag)
+{
+    /* Not 256: Microsoft's device_code runs to around a thousand characters,
+     * and a truncated one is rejected as invalid_grant on the first poll -
+     * which looks exactly like the user declining. */
+    static char device_code[4096];
+    int interval = 5, expires = 900;
+
+    {
+        char body[512];
+        snprintf(body, sizeof body, "client_id=%s&scope=%s",
+                 XC_MSA_CLIENT_ID, MSA_SCOPE_FORM);
+        XcBuf b = { 0 };
+        long st = xc_http("POST", DEVICECODE_URL,
+                          "application/x-www-form-urlencoded", body, NULL, &b);
+        struct json_object *j = b.data ? json_tokener_parse(b.data) : NULL;
+        if (st != 200 || !j) {
+            printf("[%s] RESULT: device code request failed, HTTP %ld\n", tag, st);
+            if (b.data) {
+                printf("[%s]   body: %.300s\n", tag, b.data);
+            }
+            if (j) json_object_put(j);
+            xc_buf_free(&b);
+            return 0;
+        }
+        char user_code[64], verify[256];
+        xc_jstr(j, "user_code", user_code, sizeof user_code);
+        if (!xc_jstr(j, "verification_uri", verify, sizeof verify)) {
+            snprintf(verify, sizeof verify, "https://www.microsoft.com/link");
+        }
+        xc_jstr(j, "device_code", device_code, sizeof device_code);
+        interval = xc_jint(j, "interval", 5);
+        expires = xc_jint(j, "expires_in", 900);
+
+        printf("\n");
+        printf("[%s] ====================================\n", tag);
+        printf("[%s]  Go to  %s\n", tag, verify);
+        printf("[%s]  Enter  %s\n", tag, user_code);
+        printf("[%s] ====================================\n", tag);
+        printf("[%s] waiting up to %d seconds (device code %zu chars)...\n\n",
+               tag, expires, strlen(device_code));
+
+        json_object_put(j);
+        xc_buf_free(&b);
+    }
+
+    int waited = 0;
+    while (waited < expires) {
+        sleep(interval);
+        waited += interval;
+
+        static char body[8192];
+        snprintf(body, sizeof body,
+                 "client_id=%s&device_code=%s"
+                 "&grant_type=urn:ietf:params:oauth:grant-type:device_code",
+                 XC_MSA_CLIENT_ID, device_code);
+        XcBuf b = { 0 };
+        long st = xc_http("POST", TOKEN_URL,
+                          "application/x-www-form-urlencoded", body, NULL, &b);
+        struct json_object *j = b.data ? json_tokener_parse(b.data) : NULL;
+        int done = 0, failed = 0;
+
+        if (j && st == 200) {
+            if (xc_jstr(j, "access_token", access, accesssz)) {
+                xc_jstr(j, "refresh_token", refresh, refreshsz);
+                done = 1;
+            }
+        } else if (j) {
+            char e[128];
+            xc_jstr(j, "error", e, sizeof e);
+            if (strcmp(e, "authorization_pending") == 0) {
+                printf("[%s]   still waiting (%ds)\n", tag, waited);
+            } else if (strcmp(e, "slow_down") == 0) {
+                interval += 5;
+                printf("[%s]   slowing down to %ds\n", tag, interval);
+            } else {
+                char d[300];
+                xc_jstr(j, "error_description", d, sizeof d);
+                printf("[%s] RESULT: sign-in stopped: %s\n", tag,
+                       e[0] ? e : "unknown");
+                if (d[0]) {
+                    printf("[%s]   %.280s\n", tag, d);
+                }
+                failed = 1;
+            }
+        }
+        if (j) json_object_put(j);
+        xc_buf_free(&b);
+        if (done) {
+            return 1;
+        }
+        if (failed) {
+            return 0;
+        }
+    }
+    printf("[%s] RESULT: the code expired without a sign-in.\n", tag);
+    return 0;
+}
+
+/* ----- the chain --------------------------------------------------------- */
+
+int xc_auth_signin(XcAuth *a, const char *tag)
+{
+    memset(a, 0, sizeof *a);
+
+    if (access(XC_CA_BUNDLE, R_OK) != 0) {
+        printf("[%s] RESULT: %s is missing - deploy PCC 1.5.1 or later first; "
+               "without it nothing will verify.\n", tag, XC_CA_BUNDLE);
+        return 1;
+    }
+
+    static char msa_access[XC_TOKEN_MAX];
+    static char xbl_token[XC_TOKEN_MAX];
+    static char xsts[XC_TOKEN_MAX];
+    char uhs[128] = { 0 };
+
+    /* ---- 1. an MSA access token, the quiet way if we can ---- */
+    if (store_load(a->refresh, sizeof a->refresh)
+        && msa_refresh(a->refresh, MSA_SCOPE_FORM, TOKEN_URL,
+                       msa_access, sizeof msa_access,
+                       a->refresh, sizeof a->refresh, tag)) {
+        a->cached = 1;
+        printf("[%s] 1/5 signed in from the stored token - no code needed\n", tag);
+    } else {
+        printf("[%s] 1/5 asking Microsoft for a device code\n", tag);
+        if (!msa_device_code(msa_access, sizeof msa_access,
+                             a->refresh, sizeof a->refresh, tag)) {
+            return 1;
+        }
+        printf("[%s] 2/5 signed in (access token %zu chars)\n", tag,
+               strlen(msa_access));
+    }
+    if (a->refresh[0]) {
+        store_save(a->refresh);
+    }
+
+    /* ---- 2. Xbox Live user token ---- */
+    printf("[%s] 3/5 exchanging it for an Xbox Live user token\n", tag);
+    {
+        struct json_object *props = json_object_new_object();
+        json_object_object_add(props, "AuthMethod", json_object_new_string("RPS"));
+        json_object_object_add(props, "SiteName",
+                               json_object_new_string("user.auth.xboxlive.com"));
+        /* "d=" is the prefix for a v2 (MSAL) token; "t=" is the legacy one. */
+        static char ticket[XC_TOKEN_MAX + 8];
+        snprintf(ticket, sizeof ticket, "d=%s", msa_access);
+        json_object_object_add(props, "RpsTicket", json_object_new_string(ticket));
+
+        struct json_object *root = json_object_new_object();
+        json_object_object_add(root, "Properties", props);
+        json_object_object_add(root, "RelyingParty",
+                               json_object_new_string("http://auth.xboxlive.com"));
+        json_object_object_add(root, "TokenType", json_object_new_string("JWT"));
+
+        XcBuf b = { 0 };
+        long st = xc_http("POST", XBL_USER_URL, "application/json",
+                          json_object_to_json_string(root), NULL, &b);
+        json_object_put(root);
+
+        struct json_object *j = b.data ? json_tokener_parse(b.data) : NULL;
+        if (st != 200 || !j || !xc_jstr(j, "Token", xbl_token, sizeof xbl_token)) {
+            printf("[%s] RESULT: user token failed, HTTP %ld\n", tag, st);
+            if (b.data) {
+                printf("[%s]   body: %.200s\n", tag, b.data);
+            }
+            if (j) json_object_put(j);
+            xc_buf_free(&b);
+            return 1;
+        }
+        struct json_object *xui = xc_jobj(xc_jobj(j, "DisplayClaims"), "xui");
+        if (xui && json_object_get_type(xui) == json_type_array
+            && json_object_array_length(xui) > 0) {
+            xc_jstr(json_object_array_get_idx(xui, 0), "uhs", uhs, sizeof uhs);
+        }
+        printf("[%s]   user token %zu chars, user hash %s\n", tag,
+               strlen(xbl_token), uhs[0] ? "present" : "MISSING");
+        json_object_put(j);
+        xc_buf_free(&b);
+    }
+
+    /* ---- 3. XSTS for xCloud ---- */
+    printf("[%s] 4/5 XSTS for %s\n", tag, RP_GSSV);
+    {
+        struct json_object *toks = json_object_new_array();
+        json_object_array_add(toks, json_object_new_string(xbl_token));
+        struct json_object *props = json_object_new_object();
+        json_object_object_add(props, "SandboxId", json_object_new_string("RETAIL"));
+        json_object_object_add(props, "UserTokens", toks);
+
+        struct json_object *root = json_object_new_object();
+        json_object_object_add(root, "Properties", props);
+        json_object_object_add(root, "RelyingParty", json_object_new_string(RP_GSSV));
+        json_object_object_add(root, "TokenType", json_object_new_string("JWT"));
+
+        XcBuf b = { 0 };
+        long st = xc_http("POST", XSTS_URL, "application/json",
+                          json_object_to_json_string(root), NULL, &b);
+        json_object_put(root);
+
+        struct json_object *j = b.data ? json_tokener_parse(b.data) : NULL;
+        if (st != 200 || !j || !xc_jstr(j, "Token", xsts, sizeof xsts)) {
+            printf("[%s] RESULT: XSTS failed, HTTP %ld\n", tag, st);
+            if (j) {
+                /* XErr says why far more usefully than the status does. */
+                printf("[%s]   XErr %d\n", tag, xc_jint(j, "XErr", 0));
+            }
+            if (b.data) {
+                printf("[%s]   body: %.200s\n", tag, b.data);
+            }
+            if (j) json_object_put(j);
+            xc_buf_free(&b);
+            return 1;
+        }
+        printf("[%s]   XSTS token %zu chars\n", tag, strlen(xsts));
+        json_object_put(j);
+        xc_buf_free(&b);
+    }
+
+    /* ---- 4. GSSV login ---- */
+    printf("[%s] 5/5 logging in to %s\n", tag, GSSV_LOGIN_URL);
+    {
+        struct json_object *root = json_object_new_object();
+        json_object_object_add(root, "token", json_object_new_string(xsts));
+        json_object_object_add(root, "offeringId",
+                               json_object_new_string(XC_OFFERING));
+
+        XcBuf b = { 0 };
+        long st = xc_http("POST", GSSV_LOGIN_URL, "application/json",
+                          json_object_to_json_string(root), NULL, &b);
+        json_object_put(root);
+
+        if (st == 403) {
+            printf("[%s] RESULT: HTTP 403 - the account has no Game Pass plan "
+                   "that includes cloud gaming, or xCloud is not offered in "
+                   "this region. The chain itself worked.\n", tag);
+            xc_buf_free(&b);
+            return 2;
+        }
+        struct json_object *j = b.data ? json_tokener_parse(b.data) : NULL;
+        if (st != 200 || !j || !xc_jstr(j, "gsToken", a->gstoken, sizeof a->gstoken)) {
+            printf("[%s] RESULT: GSSV login failed, HTTP %ld\n", tag, st);
+            if (b.data) {
+                printf("[%s]   body: %.200s\n", tag, b.data);
+            }
+            if (j) json_object_put(j);
+            xc_buf_free(&b);
+            return 1;
+        }
+        xc_jstr(j, "market", a->market, sizeof a->market);
+        printf("[%s]   gsToken %zu chars, market %s, valid %ds\n", tag,
+               strlen(a->gstoken), a->market[0] ? a->market : "?",
+               xc_jint(j, "durationInSeconds", 0));
+
+        /* The regions, and the default one's baseUri - every later call hangs
+         * off it. Region names are service geography, not account data. */
+        struct json_object *regions = xc_jobj(xc_jobj(j, "offeringSettings"),
+                                              "regions");
+        if (regions && json_object_get_type(regions) == json_type_array) {
+            size_t n = json_object_array_length(regions);
+            for (size_t i = 0; i < n; i++) {
+                struct json_object *r = json_object_array_get_idx(regions, i);
+                char name[64], uri[256];
+                xc_jstr(r, "name", name, sizeof name);
+                xc_jstr(r, "baseUri", uri, sizeof uri);
+                int is_default = xc_jbool(r, "isDefault");
+                if (is_default || !a->base_uri[0]) {
+                    snprintf(a->base_uri, sizeof a->base_uri, "%s", uri);
+                    snprintf(a->region, sizeof a->region, "%s", name);
+                }
+            }
+            printf("[%s]   %zu region(s), using %s\n", tag, n,
+                   a->region[0] ? a->region : "?");
+        }
+        json_object_put(j);
+        xc_buf_free(&b);
+    }
+
+    if (!a->base_uri[0]) {
+        printf("[%s] RESULT: signed in, but the login named no region to "
+               "stream from.\n", tag);
+        return 1;
+    }
+    return 0;
+}
+
+int xc_auth_transfer_token(const XcAuth *a, char *out, size_t outsz,
+                           const char *tag)
+{
+    if (!a->refresh[0]) {
+        printf("[%s]   no refresh token, so no transfer token\n", tag);
+        return 0;
+    }
+    /* The purpose scope is sent as-is, "service::" prefix and all; only the
+     * space in it would need encoding and there is none. */
+    if (!msa_refresh(a->refresh, TRANSFER_SCOPE, LEGACY_TOKEN_URL,
+                     out, outsz, NULL, 0, tag)) {
+        return 0;
+    }
+    printf("[%s]   console-transfer token %zu chars\n", tag, strlen(out));
+    return 1;
+}
