@@ -123,8 +123,13 @@ int pcc_store_fetch(const XcAuth *a, PccStore *st, int hydrate_count,
     st->count = 0;
     st->playable_count = 0;
 
+    snprintf(st->market, sizeof st->market, "%s",
+             a->market[0] ? a->market : "US");
+
     char ct[512] = { 0 };
-    for (int p = 0; p < 20 && st->count < PCC_STORE_MAX; p++) {
+    /* Enough pages for the whole catalogue at 200 a page, with room to spare:
+     * stopping early is what hid every playable title. */
+    for (int p = 0; p < 25 && st->count < PCC_STORE_MAX; p++) {
         int before = st->count;
         char next[512];
         page(a, st, ct, next, sizeof next);
@@ -336,7 +341,26 @@ static int SDLCALL art_worker(void *user)
         }
         SDL_UnlockMutex(st->mu);
 
+        /* Nothing wants art. Before idling, fill in names for anything
+         * on screen that has none: a tile with no name cannot have artwork
+         * either, because the URL arrives with the name. */
         if (want < 0) {
+            int unnamed = -1;
+            SDL_LockMutex(st->mu);
+            for (int i = 0; i < st->count; i++) {
+                if (st->t[i].art_wanted && !st->t[i].hydrated
+                    && st->t[i].product_id[0]) {
+                    unnamed = i;
+                    break;
+                }
+            }
+            SDL_UnlockMutex(st->mu);
+            if (unnamed >= 0) {
+                /* A batch around it, so paging forward costs one request
+                 * rather than twenty. hydrate takes the lock itself. */
+                pcc_store_hydrate(st, st->market, unnamed, 20);
+                continue;
+            }
             SDL_Delay(50);
             continue;
         }

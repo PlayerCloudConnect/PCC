@@ -42,7 +42,7 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.8.0"
+#define PCC_VERSION "1.8.1"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -745,7 +745,9 @@ int main(void)
     int sel = 0;
     int running = 1;
     int view = VIEW_MENU;
-    XboxView xv;
+    /* Static, not automatic: the catalogue inside it is nearly 3 MB and
+     * main()'s frame is not the place for that. */
+    static XboxView xv;
     memset(&xv, 0, sizeof xv);
     xv.result = -1;
     xv.mu = SDL_CreateMutex();

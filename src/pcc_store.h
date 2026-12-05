@@ -19,9 +19,16 @@
 
 #include "pcc_xbox.h"
 
-/* How much of the catalogue to hold. It runs to around 2,900 titles; this is
- * as much as anyone will scroll in one sitting, and bounds the memory. */
-#define PCC_STORE_MAX 600
+/* The whole catalogue, which runs to about 2,900 titles.
+ *
+ * 600 was the first guess and it was wrong in a way worth recording: the
+ * service returns the catalogue alphabetically, and on an account with a
+ * handful of entitlements the first playable title turns up around the
+ * four-hundredth entry. Capping at 600 - three pages - showed a grid with
+ * nothing playable in it at all, which reads exactly like a broken account.
+ *
+ * An entry is about 900 bytes, so holding all of it costs under 3 MB. */
+#define PCC_STORE_MAX 3000
 
 /* Tiles kept decoded at any time. 32 at 220x330 is about 9 MB. */
 #define PCC_STORE_ART_MAX 32
@@ -48,6 +55,7 @@ typedef struct PccStore {
     PccStoreTitle t[PCC_STORE_MAX];
     int count;
     int playable_count;
+    char market[16];      /* kept so the worker can hydrate as you scroll */
 
     SDL_mutex  *mu;
     SDL_Thread *worker;
