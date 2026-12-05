@@ -14,17 +14,31 @@
  *   2. They were plaintext, so anything that did read them got the real
  *      thing.
  *
- * The first is the one that matters, and encryption does not fix it - a key
- * that has to live on the same console is obfuscation against anyone with
- * filesystem access, not protection. So this moves the files somewhere websrv
- * does not scan (PCC_SECRET_DIR, outside /data/homebrew) AND encrypts them,
- * so that if they are ever exposed again by some other route the bytes are
- * not immediately useful.
+ * Moving them was tried first and did not work. websrv's APP SCANNING is
+ * limited to /data/homebrew, which is the documented part - but its /fs route
+ * is a general read-only filesystem browser rooted at /, and it serves any
+ * path. Measured:
  *
- * AES-256-GCM, a fresh 96-bit nonce per write, and the authentication tag
- * checked on read, so a truncated or edited file is refused rather than
- * half-believed. The key is 32 bytes from the console's own RNG, written once
- * with mode 0600.
+ *     GET /fs/data/pcc/key       ->  200, 32 bytes
+ *     GET /fs/data/pcc/xbox.enc  ->  200, 429 bytes
+ *
+ * So there is nowhere on the console to hide a file, and a key kept in one is
+ * served next to the ciphertext it protects - which is worse than plaintext,
+ * because it looks protected.
+ *
+ * The key is therefore not stored at all. It is derived from the console's own
+ * identity (sceKernelGetOpenPsId) and a per-file salt, and the salt is the
+ * only part written down. Someone reading these files over HTTP gets a salt
+ * and a ciphertext and cannot do anything with either.
+ *
+ * What this still does not defend against: code running ON the console, which
+ * can call the same syscall. That is inherent - there is no secure element
+ * available to homebrew - and the threat actually being fixed is the network
+ * one, which is the one that was real.
+ *
+ * AES-256-GCM, a fresh 96-bit nonce and salt per write, and the
+ * authentication tag checked on read, so a truncated or edited file is
+ * refused rather than half-believed.
  */
 #ifndef PCC_SECRET_H
 #define PCC_SECRET_H

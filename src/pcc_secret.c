@@ -12,19 +12,23 @@
 
 #include <openssl/evp.h>
 
-/* libSceRandom, declared by hand: the SDK ships the import library but no
- * header. A key wants real randomness, not a hash of the clock. */
+/* Both declared by hand: the SDK ships the import libraries but no headers.
+ *
+ * sceKernelGetOpenPsId gives this console's own 16-byte identifier. It is not
+ * a secret in any strong sense - other code on the console can ask for it too
+ * - but it is not on the filesystem, which is the whole point: websrv will
+ * serve any file and cannot make a syscall. */
 int sceRandomGetRandomNumber(uint8_t *buf, size_t size);
+int sceKernelGetOpenPsId(uint8_t psid[16]);
 
-#define KEY_PATH   PCC_SECRET_DIR "/key"
+#define LEGACY_KEY_PATH PCC_SECRET_DIR "/key"
 #define KEY_LEN    32   /* AES-256 */
 #define NONCE_LEN  12   /* 96 bits, what GCM is specified for */
 #define TAG_LEN    16
-#define MAGIC      "PCCSEC01"
+#define SALT_LEN   16
+#define MAGIC      "PCCSEC02"
+#define LEGACY_MAGIC "PCCSEC01"
 #define MAGIC_LEN  8
-
-/* Header on disk: magic, nonce, tag, then the ciphertext. */
-#define HDR_LEN (MAGIC_LEN + NONCE_LEN + TAG_LEN)
 
 static int ensure_dir(void)
 {
@@ -36,41 +40,66 @@ static int ensure_dir(void)
     return -1;
 }
 
-/* The key, made once and kept. */
-static int load_key(uint8_t key[KEY_LEN])
+/* The key for a given salt, derived rather than stored.
+ *
+ * SHA-256 over the console id, the salt and a label. Not a password hash, and
+ * it does not need to be: the console id is 16 bytes of high-entropy input,
+ * not something guessable, so there is nothing for an iterated KDF to slow
+ * down. The label keeps this key distinct from anything else that might one
+ * day derive from the same id. */
+static int derive_key(const uint8_t salt[SALT_LEN], uint8_t key[KEY_LEN])
 {
-    if (ensure_dir() != 0) {
+    uint8_t psid[16];
+    memset(psid, 0, sizeof psid);
+    if (sceKernelGetOpenPsId(psid) != 0) {
+        printf("[PCC] secret: the console would not identify itself - "
+               "refusing to store credentials weakly\n");
         return -1;
     }
 
-    int fd = open(KEY_PATH, O_RDONLY);
-    if (fd >= 0) {
-        ssize_t n = read(fd, key, KEY_LEN);
-        close(fd);
-        if (n == KEY_LEN) {
-            return 0;
-        }
-        /* A short key file is damaged. Starting again loses whatever was
-         * encrypted with the old one, which is a sign-in and not data - so
-         * say so and carry on rather than refusing to run. */
-        printf("[PCC] secret: key file was %zd bytes, making a new one - "
-               "stored sign-ins will need doing again\n", n);
+    /* A console that answered all zeroes is not identifying itself either,
+     * and deriving from that would give every console the same key. */
+    int any = 0;
+    for (size_t i = 0; i < sizeof psid; i++) {
+        any |= psid[i];
     }
-
-    if (sceRandomGetRandomNumber(key, KEY_LEN) != 0) {
-        printf("[PCC] secret: the console's RNG refused - not storing "
-               "anything rather than storing it weakly\n");
+    if (!any) {
+        printf("[PCC] secret: console id came back empty - refusing\n");
         return -1;
     }
 
-    fd = open(KEY_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    /* EVP rather than SHA256_*: the latter is deprecated in OpenSSL 3 and
+     * this builds with -Werror. */
+    EVP_MD_CTX *md = EVP_MD_CTX_new();
+    if (!md) {
+        return -1;
+    }
+    unsigned int outlen = 0;
+    int ok = EVP_DigestInit_ex(md, EVP_sha256(), NULL) == 1
+             && EVP_DigestUpdate(md, "PCC credential key v2", 21) == 1
+             && EVP_DigestUpdate(md, psid, sizeof psid) == 1
+             && EVP_DigestUpdate(md, salt, SALT_LEN) == 1
+             && EVP_DigestFinal_ex(md, key, &outlen) == 1
+             && outlen == KEY_LEN;
+    EVP_MD_CTX_free(md);
+    if (!ok) {
+        printf("[PCC] secret: key derivation failed\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* The old scheme kept a key in a file, which websrv served. Read it only to
+ * migrate, and never write it again. */
+static int legacy_key(uint8_t key[KEY_LEN])
+{
+    int fd = open(LEGACY_KEY_PATH, O_RDONLY);
     if (fd < 0) {
-        printf("[PCC] secret: cannot write the key: %s\n", strerror(errno));
         return -1;
     }
-    int ok = write(fd, key, KEY_LEN) == KEY_LEN;
+    ssize_t n = read(fd, key, KEY_LEN);
     close(fd);
-    return ok ? 0 : -1;
+    return n == KEY_LEN ? 0 : -1;
 }
 
 static void path_for(const char *name, char *out, size_t outsz)
@@ -80,8 +109,19 @@ static void path_for(const char *name, char *out, size_t outsz)
 
 int pcc_secret_write(const char *name, const void *data, size_t len)
 {
+    if (ensure_dir() != 0) {
+        return -1;
+    }
+
+    /* A fresh salt per write, so two files never share a key even though they
+     * derive from the same console id. */
+    uint8_t salt[SALT_LEN];
+    if (sceRandomGetRandomNumber(salt, sizeof salt) != 0) {
+        printf("[PCC] secret: no randomness for a salt - not writing\n");
+        return -1;
+    }
     uint8_t key[KEY_LEN];
-    if (load_key(key) != 0) {
+    if (derive_key(salt, key) != 0) {
         return -1;
     }
 
@@ -140,6 +180,7 @@ int pcc_secret_write(const char *name, const void *data, size_t len)
         return -1;
     }
     int ok = write(fd, MAGIC, MAGIC_LEN) == MAGIC_LEN
+             && write(fd, salt, SALT_LEN) == SALT_LEN
              && write(fd, nonce, NONCE_LEN) == NONCE_LEN
              && write(fd, tag, TAG_LEN) == TAG_LEN
              && write(fd, cipher, (size_t)total) == total;
@@ -164,10 +205,26 @@ long pcc_secret_read(const char *name, void *out, size_t outsz)
         return 0;  /* nothing stored, which is not an error */
     }
 
-    uint8_t magic[MAGIC_LEN], nonce[NONCE_LEN], tag[TAG_LEN];
-    if (read(fd, magic, MAGIC_LEN) != MAGIC_LEN
-        || memcmp(magic, MAGIC, MAGIC_LEN) != 0
-        || read(fd, nonce, NONCE_LEN) != NONCE_LEN
+    uint8_t magic[MAGIC_LEN], salt[SALT_LEN], nonce[NONCE_LEN], tag[TAG_LEN];
+    int legacy = 0;
+    if (read(fd, magic, MAGIC_LEN) != MAGIC_LEN) {
+        close(fd);
+        printf("[PCC] secret: %s has no usable header\n", path);
+        return -1;
+    }
+    if (memcmp(magic, MAGIC, MAGIC_LEN) == 0) {
+        if (read(fd, salt, SALT_LEN) != SALT_LEN) {
+            close(fd);
+            return -1;
+        }
+    } else if (memcmp(magic, LEGACY_MAGIC, MAGIC_LEN) == 0) {
+        legacy = 1;   /* no salt: the key was in a file */
+    } else {
+        close(fd);
+        printf("[PCC] secret: %s is not one of ours\n", path);
+        return -1;
+    }
+    if (read(fd, nonce, NONCE_LEN) != NONCE_LEN
         || read(fd, tag, TAG_LEN) != TAG_LEN) {
         close(fd);
         printf("[PCC] secret: %s has no usable header\n", path);
@@ -188,7 +245,7 @@ long pcc_secret_read(const char *name, void *out, size_t outsz)
     }
 
     uint8_t key[KEY_LEN];
-    if (load_key(key) != 0) {
+    if (legacy ? (legacy_key(key) != 0) : (derive_key(salt, key) != 0)) {
         free(cipher);
         return -1;
     }
@@ -201,7 +258,8 @@ long pcc_secret_read(const char *name, void *out, size_t outsz)
         && EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1
         && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, NONCE_LEN, NULL) == 1
         && EVP_DecryptInit_ex(ctx, NULL, NULL, key, nonce) == 1
-        && EVP_DecryptUpdate(ctx, NULL, &outl, (const uint8_t *)MAGIC,
+        && EVP_DecryptUpdate(ctx, NULL, &outl,
+                             (const uint8_t *)(legacy ? LEGACY_MAGIC : MAGIC),
                              MAGIC_LEN) == 1
         && EVP_DecryptUpdate(ctx, out, &outl, cipher, (int)clen) == 1) {
         total = outl;
@@ -223,6 +281,17 @@ long pcc_secret_read(const char *name, void *out, size_t outsz)
         printf("[PCC] secret: %s did not authenticate - treating it as "
                "absent\n", path);
         return -1;
+    }
+
+    /* An old-format file is rewritten the moment it is read, so the key file
+     * it depended on can go. Written before returning, so a crash later does
+     * not leave it half-migrated. */
+    if (legacy) {
+        printf("[PCC] secret: re-encrypting %s with a derived key\n", name);
+        if (pcc_secret_write(name, out, (size_t)total) == 0) {
+            /* Only once something of ours no longer needs it. */
+            unlink(LEGACY_KEY_PATH);
+        }
     }
     return total;
 }
