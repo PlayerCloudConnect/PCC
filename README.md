@@ -66,7 +66,7 @@ Three problems this solves, and why streaming is the right shape for each:
 
 Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
 consoles on the LAN, pairs with them, and streams live video + audio with full
-controller feedback. Current version: **1.3.1**.
+controller feedback. Current version: **1.4.0**.
 
 | Done | |
 |---|---|
@@ -81,6 +81,7 @@ controller feedback. Current version: **1.3.1**.
 | Settings | resolution, fps, codec, bitrate, stats overlay, pad feedback |
 | Capability limits | 1080p60 by default, offered only within what the display and host can do |
 | PS Plus cloud | catalogue + provisioning + stream, built but unproven (needs Premium) |
+| Steam Remote Play | discovery **works**; pairing and streaming built but unproven |
 
 **Next, in order of payoff**
 
@@ -92,10 +93,10 @@ controller feedback. Current version: **1.3.1**.
    probe that establishes this is `tools/vdecprobe`.
 2. **Audio/video sync.** Frames are presented as they decode; there is no
    presentation clock yet.
-3. **Cloud backends.** PS Plus cloud streaming is now built - see below - but
-   has not yet been run against a Premium account, so treat it as unproven.
-   Steam and Xbox Cloud remain unimplemented, and the Cloud Services screen
-   says so.
+3. **Cloud backends.** PS Plus cloud streaming and Steam Remote Play are both
+   built - see below - but neither has carried a frame yet, so treat both as
+   unproven. Xbox Cloud Gaming remains unimplemented and the Cloud Services
+   screen says so.
 4. **Store packaging polish** for the Prospero Homebrew Store release.
 
 ## Deploying to the console
@@ -173,7 +174,8 @@ Steam Remote Play and Xbox Cloud Gaming, what they *would* need if they
 existed. Neither does.
 
 Files PCC keeps in `/data/homebrew/PCC/`: `settings.cfg` (plain text,
-hand-editable) and `hosts.dat` (pairing records). Side files (`registered.dat`, `account_id.txt`, `pin.txt`, and `npsso.txt`
+hand-editable), `hosts.dat` (Remote Play pairing records) and `steam.dat` (the
+device identity Steam hosts recognise). Side files (`registered.dat`, `account_id.txt`, `pin.txt`, and `npsso.txt`
 if you use it) are imported on first run and then deleted, so a credential
 lives in one place only and unpairing really removes it. A file whose value
 did not survive the import is left alone rather than deleted, since it would
@@ -215,6 +217,35 @@ stream meets the same ceiling Remote Play does.
 
 **Status: built, compiles, deploys, and has never been run against a real
 Premium account.** Nothing about it is proven.
+
+## Steam Remote Play
+
+Streams a PC running Steam, over your LAN. The protocol comes from
+[ihslib](https://github.com/mariotaku/ihslib) (LGPL-3.0), a reverse
+engineering of the Steam Link hardware, built by `scripts/build-steam.sh` -
+from the `cnapolit` fork, because upstream discards Steam's current replies.
+[docs/steam.md](docs/steam.md) has the whole story and the build details.
+
+Why it fits: like libchiaki, ihslib hands over **encoded** video and audio. So
+Steam's frames go into the same FFmpeg decoder and the same blit path PCC
+already uses, its Opus into the same SDL audio device, and the DualSense goes
+up as HID reports through ihslib's SDL provider.
+
+On the PC: Steam → Settings → Remote Play → Enable Remote Play. Then in PCC,
+**Steam** on the main menu:
+
+| | |
+|---|---|
+| **R1** | find PCs running Steam |
+| **Square** | pair, using the PIN Steam shows on the PC. Once per PC |
+| **Cross** | stream it. Opens Big Picture, which is the interface a pad can drive |
+
+Some hosts ask for a second, separate PIN when streaming starts; PCC prompts if
+so. The device identity a paired host remembers lives in `steam.dat` — delete
+it and every PC needs pairing again.
+
+**Status: discovery is proven on the console. Pairing and streaming are built
+and have never run.**
 
 ## Privacy & credentials
 

@@ -35,9 +35,10 @@
 #include "pcc_hosts.h"
 #include "pcc_caps.h"
 #include "pcc_cloud.h"
+#include "pcc_steam.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.3.1"
+#define PCC_VERSION "1.4.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -80,11 +81,13 @@ static void pcc_notify(const char *msg)
 #define VIEW_ABOUT    4
 #define VIEW_PAIRED   5
 #define VIEW_HELP     6
+#define VIEW_STEAM    7
 
 static const char *MENU[] = {
     "Remote Play",
     "Paired Devices",
     "Cloud Services",
+    "Steam",
     "Settings",
     "Signing in",
     "About",
@@ -107,7 +110,7 @@ static const char *CLOUD_TEXT[] = {
     "Decoding is still software, so a cloud 1080p60 stream faces the same",
     "ceiling as Remote Play does. 720p is the safer setting.",
     "",
-    "Steam Remote Play / Steam Link             not implemented",
+    "Steam Remote Play / Steam Link             see the Steam menu",
     "Xbox Cloud Gaming                          not implemented",
     "",
     "R1: load my games   Square: reload   Circle: back",
@@ -140,8 +143,10 @@ static const char *HELP_TEXT[] = {
     "lapse after roughly two months; redo it when cloud streaming stops working.",
     "Treat it like a password: it can act as your account until it expires.",
     "",
-    "Steam Remote Play (not implemented).  Would need no token - Steam Link pairs",
-    "with a PC running Steam using a PIN shown on the PC.",
+    "Steam Remote Play (built, not yet proven).  No token. On the PC: Steam >",
+    "Settings > Remote Play > Enable Remote Play. Then Steam > R1 to find the PC,",
+    "Square to pair with the PIN Steam shows, Cross to play. Some hosts ask for a",
+    "second PIN when streaming starts; PCC will prompt if so.",
     "",
     "Xbox Cloud Gaming (not implemented).  Would need a Microsoft account sign-in",
     "and a Game Pass Ultimate plan.",
@@ -268,6 +273,35 @@ static void host_view_scan(HostView *hv, ChiakiLog *log, const PccHostStore *sto
     char m[96];
     snprintf(m, sizeof m, "PCC: found %d console(s)", hv->n);
     pcc_notify(m);
+}
+
+/* ----- steam ----------------------------------------------------------- */
+
+/* Started on first entry to the screen rather than at boot: it brings up
+ * ihslib, its threads and a UDP socket, none of which is wanted by someone who
+ * only ever streams their PS5. */
+typedef struct steam_view {
+    PccSteam st;
+    int started;
+    int scanned;
+    int sel;
+    SDL_Surface *rows[PCC_STEAM_MAX_HOSTS];
+    SDL_Surface *result;
+} SteamView;
+
+static void steam_view_build(SteamView *sv, TTF_Font *f)
+{
+    free_surfaces(sv->rows, PCC_STEAM_MAX_HOSTS);
+    for (int i = 0; i < sv->st.count && i < PCC_STEAM_MAX_HOSTS; i++) {
+        const PccSteamHost *h = &sv->st.hosts[i];
+        char line[200];
+        snprintf(line, sizeof line, "%-28.28s  %-15s  %s", h->name, h->addr,
+                 h->games_running ? "in a game" : "idle");
+        sv->rows[i] = pcc_ui_render(f, line);
+    }
+    if (sv->sel >= sv->st.count) {
+        sv->sel = sv->st.count > 0 ? sv->st.count - 1 : 0;
+    }
 }
 
 /* ----- cloud services -------------------------------------------------- */
@@ -504,7 +538,7 @@ int main(void)
     Uint32 accent = SDL_MapRGB(s->format, 0xc8, 0x1b, 0xd8);
     Uint32 white  = SDL_MapRGB(s->format, 0xff, 0xff, 0xff);
 
-    const int rowW = 900, rowH = 88, gap = 12;
+    const int rowW = 900, rowH = 80, gap = 10;
     const int x = (SCR_W - rowW) / 2;
     const int y0 = 230;
 
@@ -522,6 +556,9 @@ int main(void)
 
     CloudView cv;
     memset(&cv, 0, sizeof cv);
+
+    SteamView sv;
+    memset(&sv, 0, sizeof sv);
 
     while (running) {
         SDL_Event e;
@@ -565,12 +602,25 @@ int main(void)
                     } else if (sel == 2) {
                         view = VIEW_CLOUD;
                     } else if (sel == 3) {
+                        char stm[200] = { 0 };
+                        if (!sv.started) {
+                            if (pcc_steam_init(&sv.st, &chiaki_log_obj,
+                                               stm, sizeof stm) == 0) {
+                                sv.started = 1;
+                            }
+                            if (sv.result) {
+                                SDL_FreeSurface(sv.result);
+                            }
+                            sv.result = pcc_ui_render(fItem, stm);
+                        }
+                        view = VIEW_STEAM;
+                    } else if (sel == 4) {
                         setSel = 0;
                         settings_build_rows(&set, fItem, setLabelTx, setValueTx);
                         view = VIEW_SETTINGS;
-                    } else if (sel == 4) {
-                        view = VIEW_HELP;
                     } else if (sel == 5) {
+                        view = VIEW_HELP;
+                    } else if (sel == 6) {
                         view = VIEW_ABOUT;
                     } else if (sel == NITEMS - 1) {
                         running = 0;
@@ -777,6 +827,84 @@ int main(void)
                                    : "PCC: could not write settings.cfg");
                         settings_dirty = 0;
                     }
+                    view = VIEW_MENU;
+                }
+                continue;
+            }
+
+            /* ---- steam ---- */
+            if (view == VIEW_STEAM) {
+                char stm[200] = { 0 };
+                if (!sv.started) {
+                    if (b == BTN_CIRCLE) {
+                        view = VIEW_MENU;
+                    }
+                    continue;
+                }
+                if (b == BTN_R1) {
+                    pcc_ui_busy(win, titleTx, fItem, "Looking for Steam on your network...");
+                    pcc_steam_discover(&sv.st, 5000, stm, sizeof stm);
+                    sv.scanned = 1;
+                    sv.sel = 0;
+                    steam_view_build(&sv, fItem);
+                    if (sv.result) {
+                        SDL_FreeSurface(sv.result);
+                    }
+                    sv.result = pcc_ui_render(fItem, stm);
+                    pcc_notify(stm);
+                } else if (b == BTN_DPUP && sv.st.count > 0) {
+                    sv.sel = (sv.sel - 1 + sv.st.count) % sv.st.count;
+                } else if (b == BTN_DPDOWN && sv.st.count > 0) {
+                    sv.sel = (sv.sel + 1) % sv.st.count;
+                } else if (b == BTN_SQUARE && sv.st.count > 0) {
+                    /* Pairing: Steam shows the PIN on the PC. */
+                    char pin[16] = { 0 };
+                    if (pcc_ui_entry(win, fItem, titleTx,
+                                     "PIN shown by Steam on the PC",
+                                     PCC_CHARSET_DIGITS, 8, pin, sizeof pin)
+                        && pin[0]) {
+                        pcc_ui_busy(win, titleTx, fItem, "Pairing with Steam...");
+                        pcc_steam_authorize(&sv.st, sv.sel, pin, 30000,
+                                            stm, sizeof stm);
+                    } else {
+                        snprintf(stm, sizeof stm, "Pairing cancelled");
+                    }
+                    if (sv.result) {
+                        SDL_FreeSurface(sv.result);
+                    }
+                    sv.result = pcc_ui_render(fItem, stm);
+                    pcc_notify(stm);
+                } else if (b == BTN_CROSS && sv.st.count > 0) {
+                    pcc_ui_busy(win, titleTx, fItem, "Asking the PC to start streaming...");
+                    int ok = pcc_steam_request(&sv.st, sv.sel, &set, 0, NULL,
+                                               20000, stm, sizeof stm);
+                    if (ok != 0 && pcc_steam_wants_pin(&sv.st)) {
+                        /* A separate PIN from the pairing one, and only some
+                         * hosts ask for it. */
+                        char pin[16] = { 0 };
+                        if (pcc_ui_entry(win, fItem, titleTx,
+                                         "Streaming PIN shown on the PC",
+                                         PCC_CHARSET_DIGITS, 8, pin, sizeof pin)
+                            && pin[0]) {
+                            pcc_ui_busy(win, titleTx, fItem, "Asking again...");
+                            ok = pcc_steam_request(&sv.st, sv.sel, &set, 0, pin,
+                                                   20000, stm, sizeof stm);
+                        }
+                    }
+                    if (ok == 0) {
+                        pcc_ui_busy(win, titleTx, fItem,
+                                    "Connecting...  (hold L1+R1+Touchpad to leave the stream)");
+                        pcc_notify("PCC: connecting to Steam...");
+                        PccStreamUi sui = { win, pad, fItem, fSmall, titleTx };
+                        pcc_steam_stream(&sv.st, &set, &sui, stm, sizeof stm);
+                        s = SDL_GetWindowSurface(win);
+                    }
+                    if (sv.result) {
+                        SDL_FreeSurface(sv.result);
+                    }
+                    sv.result = pcc_ui_render(fItem, stm);
+                    pcc_notify(stm);
+                } else if (b == BTN_CIRCLE) {
                     view = VIEW_MENU;
                 }
                 continue;
@@ -1020,6 +1148,42 @@ int main(void)
                 }
             }
             pcc_ui_blit(s, cv.result, x - 180, SCR_H - 140);
+        } else if (view == VIEW_STEAM) {
+            char hdr[220];
+            if (!sv.started) {
+                snprintf(hdr, sizeof hdr,
+                         "Steam Remote Play could not start.   Circle: back");
+            } else if (!sv.scanned) {
+                snprintf(hdr, sizeof hdr,
+                         "Streams a PC running Steam.   R1: find my PC   Circle: back");
+            } else {
+                snprintf(hdr, sizeof hdr,
+                         "%d PC%s   Cross: play   Square: pair   R1: rescan   Circle: back",
+                         sv.st.count, sv.st.count == 1 ? "" : "s");
+            }
+            SDL_Surface *h = pcc_ui_render(fSmall, hdr);
+            if (h) {
+                pcc_ui_blit(s, h, x - 180, y0 - 40);
+                SDL_FreeSurface(h);
+            }
+            for (int i = 0; i < sv.st.count && i < PCC_STEAM_MAX_HOSTS; i++) {
+                int y = y0 + 40 + i * 60;
+                if (i == sv.sel) {
+                    SDL_Rect hiRow = { x - 192, y - 6, rowW + 384, 56 };
+                    SDL_FillRect(s, &hiRow, rowSel);
+                }
+                pcc_ui_blit(s, sv.rows[i], x - 180, y);
+            }
+            if (fSmall) {
+                SDL_Surface *note = pcc_ui_render(fSmall,
+                    "Pair once: Steam on the PC shows a PIN. Streaming opens Big Picture."
+                    "  Decode is software, so 720p is the safer setting.");
+                if (note) {
+                    pcc_ui_blit(s, note, x - 180, SCR_H - 190);
+                    SDL_FreeSurface(note);
+                }
+            }
+            pcc_ui_blit(s, sv.result, x - 180, SCR_H - 140);
         } else if (view == VIEW_HELP) {
             /* Tighter leading than the other text screens: this one is long,
              * and splitting it over two pages would bury the thing people came
@@ -1055,6 +1219,9 @@ int main(void)
     if (pv.result) SDL_FreeSurface(pv.result);
     free_surfaces(cv.rows, PCC_CLOUD_MAX_TITLES);
     if (cv.result) SDL_FreeSurface(cv.result);
+    free_surfaces(sv.rows, PCC_STEAM_MAX_HOSTS);
+    if (sv.result) SDL_FreeSurface(sv.result);
+    if (sv.started) pcc_steam_fini(&sv.st);
     if (fItem) TTF_CloseFont(fItem);
     if (fSmall) TTF_CloseFont(fSmall);
     if (have_text) TTF_Quit();

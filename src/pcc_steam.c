@@ -1,0 +1,721 @@
+/* PCC Steam Remote Play — see pcc_steam.h. */
+#include "pcc_steam.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include <SDL.h>
+#include <opus/opus.h>
+
+#include <chiaki/ffmpegdecoder.h>
+
+#include <ihslib/hid/sdl.h>
+
+#include "pcc_video.h"
+#include "pcc_ui.h"
+
+#define STEAM_PATH   PCC_DIR "/steam.dat"
+#define STEAM_MAGIC  0x53434350u    /* "PCCS" */
+#define STEAM_VER    1u
+
+/* libSceRandom, declared by hand: the SDK ships the import library but no
+ * header. The device secret is a credential a paired host recognises, so it
+ * wants real randomness rather than a hash of the clock. */
+int sceRandomGetRandomNumber(uint8_t *buf, size_t size);
+
+/* DualSense button indices in the SDL ps5 joystick btn_map order, as used
+ * everywhere else in PCC. */
+#define BTN_TOUCHPAD 4
+#define BTN_L1       9
+#define BTN_R1      10
+#define COMBO_MS  1000
+
+/* ----- identity ---------------------------------------------------------- */
+
+typedef struct steam_file {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t device_id;
+    uint8_t  secret[32];
+} SteamFile;
+
+static int identity_load(PccSteam *st)
+{
+    FILE *f = fopen(STEAM_PATH, "rb");
+    if (!f) {
+        return -1;
+    }
+    SteamFile sf;
+    size_t rd = fread(&sf, 1, sizeof sf, f);
+    fclose(f);
+    if (rd != sizeof sf || sf.magic != STEAM_MAGIC || sf.version != STEAM_VER) {
+        return -1;
+    }
+    st->device_id = sf.device_id;
+    memcpy(st->secret, sf.secret, sizeof st->secret);
+    return 0;
+}
+
+static int identity_save(const PccSteam *st)
+{
+    FILE *f = fopen(STEAM_PATH, "wb");
+    if (!f) {
+        return -1;
+    }
+    SteamFile sf;
+    memset(&sf, 0, sizeof sf);
+    sf.magic = STEAM_MAGIC;
+    sf.version = STEAM_VER;
+    sf.device_id = st->device_id;
+    memcpy(sf.secret, st->secret, sizeof sf.secret);
+    int ok = (fwrite(&sf, sizeof sf, 1, f) == 1);
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
+static void identity_create(PccSteam *st)
+{
+    if (sceRandomGetRandomNumber(st->secret, sizeof st->secret) != 0) {
+        /* Should not happen, but a weak secret beats refusing to run. Mixed
+         * rather than straight from the clock so two consoles set up in the
+         * same second do not collide. */
+        uint64_t seed = (uint64_t)time(NULL) ^ SDL_GetPerformanceCounter();
+        for (size_t i = 0; i < sizeof st->secret; i++) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            st->secret[i] = (uint8_t)(seed >> 33);
+        }
+    }
+    uint8_t idbuf[8];
+    if (sceRandomGetRandomNumber(idbuf, sizeof idbuf) == 0) {
+        memcpy(&st->device_id, idbuf, sizeof st->device_id);
+    } else {
+        memcpy(&st->device_id, st->secret, sizeof st->device_id);
+    }
+    /* Steam treats 0 as unset. */
+    if (st->device_id == 0) {
+        st->device_id = 0x5043435f50533500ULL;   /* "PCC_PS5" */
+    }
+}
+
+/* ----- client callbacks -------------------------------------------------- */
+
+static void on_discovered(IHS_Client *client, const IHS_HostInfo *host, void *context)
+{
+    (void)client;
+    PccSteam *st = context;
+
+    /* Steam answers more than once; keep one entry per instance. */
+    for (int i = 0; i < st->count; i++) {
+        if (st->hosts[i].info.instanceId == host->instanceId) {
+            st->hosts[i].games_running = host->gamesRunning ? 1 : 0;
+            return;
+        }
+    }
+    if (st->count >= PCC_STEAM_MAX_HOSTS) {
+        return;
+    }
+
+    PccSteamHost *h = &st->hosts[st->count];
+    memset(h, 0, sizeof *h);
+    h->info = *host;
+    snprintf(h->name, sizeof h->name, "%s",
+             host->hostname[0] ? host->hostname : "(unnamed PC)");
+    char *a = IHS_IPAddressToString(&host->address.ip);
+    snprintf(h->addr, sizeof h->addr, "%s", a ? a : "?");
+    h->games_running = host->gamesRunning ? 1 : 0;
+    st->count++;
+}
+
+static void on_auth_success(IHS_Client *client, const IHS_HostInfo *host,
+                            uint64_t steamId, void *context)
+{
+    (void)client; (void)host;
+    PccSteam *st = context;
+    st->steam_id = steamId;
+    st->auth_state = 1;
+}
+
+static void on_auth_failed(IHS_Client *client, const IHS_HostInfo *host,
+                           IHS_AuthorizationResult result, void *context)
+{
+    (void)client; (void)host;
+    PccSteam *st = context;
+    st->auth_result = result;
+    st->auth_state = -1;
+}
+
+static void on_stream_success(IHS_Client *client, const IHS_HostInfo *host,
+                              const IHS_SocketAddress *address,
+                              const uint8_t *sessionKey, size_t sessionKeyLen,
+                              void *context)
+{
+    (void)client; (void)host;
+    PccSteam *st = context;
+
+    memset(&st->session_info, 0, sizeof st->session_info);
+    st->session_info.address = *address;
+    if (sessionKeyLen > sizeof st->session_info.sessionKey) {
+        sessionKeyLen = sizeof st->session_info.sessionKey;
+    }
+    memcpy(st->session_info.sessionKey, sessionKey, sessionKeyLen);
+    st->session_info.sessionKeyLen = sessionKeyLen;
+    st->session_info.steamId = st->steam_id;
+    st->stream_state = 1;
+}
+
+static void on_stream_failed(IHS_Client *client, const IHS_HostInfo *host,
+                             IHS_StreamingResult result, void *context)
+{
+    (void)client; (void)host;
+    PccSteam *st = context;
+    st->stream_result = result;
+    st->stream_state = -1;
+}
+
+/* ----- lifecycle --------------------------------------------------------- */
+
+int pcc_steam_init(PccSteam *st, ChiakiLog *log, char *status, int status_sz)
+{
+    memset(st, 0, sizeof *st);
+    st->log = log;
+
+    if (identity_load(st) != 0) {
+        identity_create(st);
+        if (identity_save(st) != 0) {
+            printf("[PCC] steam: could not write %s - hosts will need pairing "
+                   "again next time\n", STEAM_PATH);
+        }
+    }
+    snprintf(st->device_name, sizeof st->device_name, "PCC on PS5");
+
+    IHS_Init();
+
+    st->config.deviceId = st->device_id;
+    st->config.secretKey = st->secret;
+    st->config.deviceName = st->device_name;
+
+    st->client = IHS_ClientCreate(&st->config);
+    if (!st->client) {
+        snprintf(status, status_sz, "Steam client could not start");
+        IHS_Quit();
+        return -1;
+    }
+
+    IHS_ClientDiscoveryCallbacks dcb;
+    memset(&dcb, 0, sizeof dcb);
+    dcb.discovered = on_discovered;
+    IHS_ClientSetDiscoveryCallbacks(st->client, &dcb, st);
+
+    IHS_ClientAuthorizationCallbacks acb;
+    memset(&acb, 0, sizeof acb);
+    acb.success = on_auth_success;
+    acb.failed = on_auth_failed;
+    IHS_ClientSetAuthorizationCallbacks(st->client, &acb, st);
+
+    IHS_ClientStreamingCallbacks scb;
+    memset(&scb, 0, sizeof scb);
+    scb.success = on_stream_success;
+    scb.failed = on_stream_failed;
+    IHS_ClientSetStreamingCallbacks(st->client, &scb, st);
+
+    snprintf(status, status_sz, "Steam ready");
+    return 0;
+}
+
+void pcc_steam_fini(PccSteam *st)
+{
+    if (st->client) {
+        IHS_ClientStop(st->client);
+        IHS_ClientThreadedJoin(st->client);
+        IHS_ClientDestroy(st->client);
+        st->client = NULL;
+        IHS_Quit();
+    }
+}
+
+int pcc_steam_discover(PccSteam *st, int wait_ms, char *status, int status_sz)
+{
+    if (!st->client) {
+        snprintf(status, status_sz, "Steam client not running");
+        return -1;
+    }
+    st->count = 0;
+
+    if (!IHS_ClientStartDiscovery(st->client, 1000)) {
+        snprintf(status, status_sz, "Discovery failed: %s",
+                 IHS_ClientError(st->client));
+        return -1;
+    }
+    for (int waited = 0; waited < wait_ms; waited += 100) {
+        SDL_Delay(100);
+    }
+    IHS_ClientStopDiscovery(st->client);
+
+    if (st->count == 0) {
+        snprintf(status, status_sz,
+                 "No PC answered. Steam must be running with Remote Play on.");
+        return -1;
+    }
+    snprintf(status, status_sz, "Found %d PC%s", st->count,
+             st->count == 1 ? "" : "s");
+    return 0;
+}
+
+int pcc_steam_authorize(PccSteam *st, int at, const char *pin, int wait_ms,
+                        char *status, int status_sz)
+{
+    if (at < 0 || at >= st->count) {
+        snprintf(status, status_sz, "No PC selected");
+        return -1;
+    }
+    st->auth_state = 0;
+    st->auth_result = IHS_AuthorizationSuccess;
+
+    if (!IHS_ClientAuthorizationRequest(st->client, &st->hosts[at].info, pin)) {
+        snprintf(status, status_sz, "Pairing could not start: %s",
+                 IHS_ClientError(st->client));
+        return -1;
+    }
+    for (int waited = 0; waited < wait_ms && st->auth_state == 0; waited += 100) {
+        SDL_Delay(100);
+    }
+
+    if (st->auth_state == 1) {
+        snprintf(status, status_sz, "Paired with %s", st->hosts[at].name);
+        return 0;
+    }
+    if (st->auth_state == 0) {
+        IHS_ClientAuthorizationCancel(st->client);
+        snprintf(status, status_sz, "%s never answered the pairing request",
+                 st->hosts[at].name);
+        return -1;
+    }
+
+    const char *why;
+    switch (st->auth_result) {
+    case IHS_AuthorizationDenied:   why = "the PC refused it"; break;
+    case IHS_AuthorizationNotLoggedIn: why = "nobody is signed in to Steam"; break;
+    case IHS_AuthorizationOffline:  why = "Steam is offline"; break;
+    case IHS_AuthorizationBusy:     why = "Steam is busy"; break;
+    case IHS_AuthorizationTimedOut: why = "it timed out"; break;
+    case IHS_AuthorizationCanceled: why = "it was cancelled on the PC"; break;
+    default:                        why = "Steam rejected it"; break;
+    }
+    snprintf(status, status_sz, "Pairing failed - %s", why);
+    return -1;
+}
+
+int pcc_steam_wants_pin(const PccSteam *st)
+{
+    return st->stream_state == -1 && st->stream_result == IHS_StreamingPINRequired;
+}
+
+int pcc_steam_request(PccSteam *st, int at, const PccSettings *set,
+                      uint64_t game_id, const char *pin, int wait_ms,
+                      char *status, int status_sz)
+{
+    if (at < 0 || at >= st->count) {
+        snprintf(status, status_sz, "No PC selected");
+        return -1;
+    }
+    st->stream_state = 0;
+
+    IHS_StreamingRequest req;
+    memset(&req, 0, sizeof req);
+    if (pin && pin[0]) {
+        snprintf(req.pin, sizeof req.pin, "%s", pin);
+    }
+    req.streamingEnable.video = true;
+    req.streamingEnable.audio = true;
+    req.streamingEnable.input = true;
+    /* PCC's window is 1080p and the decoder is software, so ask for no more
+     * than the stream profile says. */
+    req.maxResolution.x = (set->res >= 1080) ? 1920 : 1280;
+    req.maxResolution.y = (set->res >= 1080) ? 1080 : 720;
+    req.audioChannelCount = 2;
+    /* Big Picture is the one of the four that is usable from a sofa with a
+     * pad; Desktop would need a mouse. */
+    req.streamingInterface = IHS_StreamInterfaceBigPicture;
+    req.gameId = game_id;
+
+    if (!IHS_ClientStreamingRequest(st->client, &st->hosts[at].info, &req)) {
+        snprintf(status, status_sz, "Could not ask %s to stream: %s",
+                 st->hosts[at].name, IHS_ClientError(st->client));
+        return -1;
+    }
+    for (int waited = 0; waited < wait_ms && st->stream_state == 0; waited += 100) {
+        SDL_Delay(100);
+    }
+
+    if (st->stream_state == 1) {
+        snprintf(status, status_sz, "%s is ready to stream", st->hosts[at].name);
+        return 0;
+    }
+    if (st->stream_state == 0) {
+        snprintf(status, status_sz, "%s never answered", st->hosts[at].name);
+        return -1;
+    }
+    if (st->stream_result == IHS_StreamingPINRequired) {
+        snprintf(status, status_sz, "%s wants its streaming PIN",
+                 st->hosts[at].name);
+        return -1;
+    }
+    if (st->stream_result == IHS_StreamingUnauthorized) {
+        snprintf(status, status_sz, "Not paired with %s yet - press Square",
+                 st->hosts[at].name);
+        return -1;
+    }
+    snprintf(status, status_sz, "%s refused to stream (code %d)",
+             st->hosts[at].name, (int)st->stream_result);
+    return -1;
+}
+
+/* ----- the session ------------------------------------------------------- */
+
+typedef struct steam_ctx {
+    ChiakiLog *log;
+    const PccSettings *set;
+
+    ChiakiFfmpegDecoder dec;
+    int dec_ready;
+    volatile int frame_ready;
+
+    OpusDecoder *opus;
+    SDL_AudioDeviceID audio;
+    int channels;
+
+    volatile int connected;
+    volatile int finished;
+    long submitted;
+} SteamCtx;
+
+static void steam_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
+{
+    (void)decoder;
+    SteamCtx *c = user;
+    c->frame_ready = 1;
+}
+
+/* -- session -- */
+
+static void sess_configuring(IHS_Session *session, IHS_SessionConfig *config, void *context)
+{
+    (void)session;
+    SteamCtx *c = context;
+    config->enableAudio = true;
+    /* HEVC costs less bandwidth but more CPU, and decode here is software. */
+    config->enableHevc = c->set->codec ? true : false;
+}
+
+static void sess_connected(IHS_Session *session, void *context)
+{
+    (void)session;
+    ((SteamCtx *)context)->connected = 1;
+}
+
+static void sess_disconnected(IHS_Session *session, void *context)
+{
+    (void)session;
+    ((SteamCtx *)context)->finished = 1;
+}
+
+/* -- video -- */
+
+static int video_start(IHS_Session *session, const IHS_StreamVideoConfig *config, void *context)
+{
+    (void)session;
+    SteamCtx *c = context;
+
+    ChiakiCodec codec = (config->codec == IHS_StreamVideoCodecHEVC)
+                        ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
+    if (config->codec != IHS_StreamVideoCodecH264
+        && config->codec != IHS_StreamVideoCodecHEVC) {
+        printf("[PCC] steam: unsupported video codec %d\n", (int)config->codec);
+        return -1;
+    }
+    printf("[PCC] steam: video %ux%u %s\n", config->width, config->height,
+           codec == CHIAKI_CODEC_H265 ? "HEVC" : "H264");
+
+    if (chiaki_ffmpeg_decoder_init(&c->dec, c->log, codec,
+                                   (unsigned int)c->set->fps, NULL, NULL,
+                                   steam_frame_available, c) != CHIAKI_ERR_SUCCESS) {
+        printf("[PCC] steam: decoder init failed\n");
+        return -1;
+    }
+    c->dec_ready = 1;
+    return 0;
+}
+
+static IHS_StreamVideoSubmitResult video_submit(IHS_Session *session, IHS_Buffer *data,
+                                                IHS_StreamVideoFrameFlag flags, void *context)
+{
+    (void)session; (void)flags;
+    SteamCtx *c = context;
+    if (!c->dec_ready) {
+        return IHS_StreamVideoSubmitError;
+    }
+    /* Exactly what libchiaki's own video sink does with its samples - this is
+     * why the Steam path needs no decoder of its own. */
+    if (!chiaki_ffmpeg_decoder_video_sample_cb(IHS_BufferPointer(data), data->size,
+                                               0, false, &c->dec)) {
+        return IHS_StreamVideoSubmitReportLost;
+    }
+    c->submitted++;
+    return IHS_StreamVideoSubmitOK;
+}
+
+static void video_stop(IHS_Session *session, void *context)
+{
+    (void)session;
+    SteamCtx *c = context;
+    if (c->dec_ready) {
+        chiaki_ffmpeg_decoder_fini(&c->dec);
+        c->dec_ready = 0;
+    }
+}
+
+static int video_set_capture_size(IHS_Session *session, int width, int height, void *context)
+{
+    (void)session; (void)width; (void)height; (void)context;
+    return 0;
+}
+
+/* -- audio -- */
+
+static int audio_start(IHS_Session *session, const IHS_StreamAudioConfig *config, void *context)
+{
+    (void)session;
+    SteamCtx *c = context;
+
+    if (config->codec != IHS_StreamAudioCodecOpus) {
+        printf("[PCC] steam: unsupported audio codec %d\n", (int)config->codec);
+        return -1;
+    }
+    int err = 0;
+    c->channels = (int)config->channels;
+    c->opus = opus_decoder_create((opus_int32)config->frequency, c->channels, &err);
+    if (!c->opus || err != OPUS_OK) {
+        printf("[PCC] steam: opus_decoder_create failed (%d)\n", err);
+        c->opus = NULL;
+        return -1;
+    }
+
+    SDL_AudioSpec want;
+    memset(&want, 0, sizeof want);
+    want.freq = (int)config->frequency;
+    want.format = AUDIO_S16SYS;
+    want.channels = (Uint8)config->channels;
+    want.samples = 1024;
+    want.callback = NULL;        /* queued, like the Remote Play path */
+    c->audio = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    if (!c->audio) {
+        printf("[PCC] steam: SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+        opus_decoder_destroy(c->opus);
+        c->opus = NULL;
+        return -1;
+    }
+    SDL_PauseAudioDevice(c->audio, 0);
+    printf("[PCC] steam: audio %u ch @ %u Hz\n", config->channels, config->frequency);
+    return 0;
+}
+
+static int audio_submit(IHS_Session *session, IHS_Buffer *data, void *context)
+{
+    (void)session;
+    SteamCtx *c = context;
+    if (!c->opus || !c->audio) {
+        return -1;
+    }
+    /* 120 ms at 48 kHz is the largest Opus frame, per channel. */
+    static int16_t pcm[5760 * 2];
+    int max_per_ch = (int)(sizeof pcm / sizeof pcm[0]) / (c->channels ? c->channels : 2);
+    int samples = opus_decode(c->opus, IHS_BufferPointer(data), (opus_int32)data->size,
+                              pcm, max_per_ch, 0);
+    if (samples <= 0) {
+        return 0;       /* a bad packet is not worth ending the stream over */
+    }
+    /* Drop rather than queue without bound if we fall behind: late audio is
+     * worse than missing audio. Same cap as the Remote Play path. */
+    Uint32 queued = SDL_GetQueuedAudioSize(c->audio);
+    if (queued < (Uint32)(samples * c->channels * 2 * 8)) {
+        SDL_QueueAudio(c->audio, pcm, (Uint32)(samples * c->channels * 2));
+    }
+    return 0;
+}
+
+static void audio_stop(IHS_Session *session, void *context)
+{
+    (void)session;
+    SteamCtx *c = context;
+    if (c->audio) {
+        SDL_CloseAudioDevice(c->audio);
+        c->audio = 0;
+    }
+    if (c->opus) {
+        opus_decoder_destroy(c->opus);
+        c->opus = NULL;
+    }
+}
+
+/* -- the loop -- */
+
+static int combo_held(SDL_Joystick *pad, Uint32 *since)
+{
+    if (!pad) {
+        return 0;
+    }
+    int down = SDL_JoystickGetButton(pad, BTN_L1)
+               && SDL_JoystickGetButton(pad, BTN_R1)
+               && SDL_JoystickGetButton(pad, BTN_TOUCHPAD);
+    if (!down) {
+        *since = 0;
+        return 0;
+    }
+    Uint32 now = SDL_GetTicks();
+    if (!*since) {
+        *since = now;
+    }
+    return (now - *since) >= COMBO_MS;
+}
+
+int pcc_steam_stream(PccSteam *st, const PccSettings *set,
+                     const PccStreamUi *ui, char *status, int status_sz)
+{
+    if (st->session_info.sessionKeyLen == 0) {
+        snprintf(status, status_sz, "No streaming session to join");
+        return -1;
+    }
+
+    SteamCtx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.log = st->log;
+    ctx.set = set;
+
+    IHS_Session *session = IHS_SessionCreate(&st->config, &st->session_info);
+    if (!session) {
+        snprintf(status, status_sz, "Steam session could not be created");
+        return -1;
+    }
+
+    IHS_StreamSessionCallbacks sc;
+    memset(&sc, 0, sizeof sc);
+    sc.configuring = sess_configuring;
+    sc.connected = sess_connected;
+    sc.disconnected = sess_disconnected;
+    IHS_SessionSetSessionCallbacks(session, &sc, &ctx);
+
+    IHS_StreamVideoCallbacks vc;
+    memset(&vc, 0, sizeof vc);
+    vc.start = video_start;
+    vc.submit = video_submit;
+    vc.stop = video_stop;
+    vc.setCaptureSize = video_set_capture_size;
+    IHS_SessionSetVideoCallbacks(session, &vc, &ctx);
+
+    IHS_StreamAudioCallbacks ac;
+    memset(&ac, 0, sizeof ac);
+    ac.start = audio_start;
+    ac.submit = audio_submit;
+    ac.stop = audio_stop;
+    IHS_SessionSetAudioCallbacks(session, &ac, &ctx);
+
+    /* The input channel carries keyboard, mouse and touch only; a pad goes up
+     * as HID reports through a provider. */
+    IHS_HIDProvider *hid = IHS_HIDProviderSDLCreateManaged();
+    if (hid) {
+        IHS_SessionHIDAddProvider(session, hid);
+    } else {
+        printf("[PCC] steam: no HID provider - the pad will not reach the PC\n");
+    }
+
+    PccVideo vid;
+    pcc_video_init(&vid, PCC_SCR_W, PCC_SCR_H);
+
+    if (!IHS_SessionConnect(session)) {
+        snprintf(status, status_sz, "Could not connect to the PC");
+        pcc_video_fini(&vid);
+        IHS_SessionDestroy(session);
+        if (hid) {
+            IHS_HIDProviderSDLDestroy(hid);
+        }
+        return -1;
+    }
+
+    /* Black until the first frame. */
+    {
+        SDL_Surface *ws = SDL_GetWindowSurface(ui->win);
+        if (ws) {
+            SDL_FillRect(ws, NULL, SDL_MapRGB(ws->format, 0, 0, 0));
+            SDL_UpdateWindowSurface(ui->win);
+        }
+    }
+
+    long presented = 0;
+    int quit = 0, timed_out = 0;
+    Uint32 combo_since = 0;
+    Uint32 t0 = SDL_GetTicks();
+
+    while (!quit && !ctx.finished) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            if (e.type == SDL_QUIT) {
+                quit = 1;
+            }
+            /* The provider is push-based: pad state reaches Steam from here. */
+            if (hid) {
+                IHS_HIDHandleSDLEvent(session, &e);
+            }
+        }
+        if (combo_held(ui->pad, &combo_since)) {
+            quit = 1;
+        }
+        if (!ctx.connected && SDL_GetTicks() - t0 > 20000) {
+            timed_out = 1;
+            break;
+        }
+
+        if (ctx.frame_ready) {
+            ctx.frame_ready = 0;
+            int32_t lost = 0;
+            ChiakiFfmpegFrame ff = chiaki_ffmpeg_decoder_pull_frame(&ctx.dec, &lost);
+            if (ff.frame) {
+                if (pcc_video_blit(&vid, ff.frame, ui->win) == 0) {
+                    presented++;
+                    pcc_video_flip(ui->win);
+                }
+                av_frame_free(&ff.frame);
+            }
+        }
+        SDL_Delay(2);
+    }
+
+    IHS_SessionDisconnect(session);
+    IHS_SessionThreadedJoin(session);
+    IHS_SessionDestroy(session);
+    if (hid) {
+        IHS_HIDProviderSDLDestroy(hid);
+    }
+    pcc_video_fini(&vid);
+
+    /* The session's own stop callbacks should have done this; be certain. */
+    if (ctx.dec_ready) {
+        chiaki_ffmpeg_decoder_fini(&ctx.dec);
+    }
+    if (ctx.audio || ctx.opus) {
+        audio_stop(NULL, &ctx);
+    }
+
+    Uint32 secs = (SDL_GetTicks() - t0) / 1000;
+    if (timed_out) {
+        snprintf(status, status_sz, "The PC never started the stream");
+        return -1;
+    }
+    if (!ctx.connected) {
+        snprintf(status, status_sz, "Stream ended before it connected");
+        return -1;
+    }
+    snprintf(status, status_sz, "Stream ended - %ld frames in %02u:%02u",
+             presented, secs / 60, secs % 60);
+    return 0;
+}

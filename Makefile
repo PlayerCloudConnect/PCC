@@ -14,7 +14,7 @@ ELF := pcc.elf
 
 # Distribution identity (also in sce_sys/param.json). TITLEID: 4 upper + 5 digits.
 TITLEID := KEEP00001
-VERSION := 1.3.1
+VERSION := 1.4.0
 
 # Homebrew tree where we installed SDL2 (from scripts/build-libs.sh).
 HB := $(PS5_PAYLOAD_SDK)/target/user/homebrew
@@ -41,9 +41,34 @@ CHIAKI_DEP_LIBS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --static -
 FFDEC_SRC := $(CHIAKI_ROOT)/chiaki-ngc/lib/src/ffmpegdecoder.c
 FFMPEG_LIBS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --static --libs libavcodec libswscale libavutil)
 
+# --- Steam Remote Play (ihslib, built by scripts/build-steam.sh) ---
+# The cnapolit fork; upstream discards Steam's current replies (docs/steam.md).
+# Four archives: the library, its POSIX socket + SDL thread backend, its
+# generated protobuf, and the SDL HID provider that carries the pad. Its
+# protobuf runtime and crypto are protobuf-c and mbedcrypto, both installed
+# into the sysroot by that script.
+IHS_ROOT := $(HOME)/pcc-steam
+IHS_SRC := $(IHS_ROOT)/ihslib
+IHS_BUILD := $(IHS_ROOT)/build/ihslib
+IHS_ARCHIVES := \
+    $(IHS_BUILD)/libihslib.a \
+    $(IHS_BUILD)/src/platforms/libihs-platforms.a \
+    $(IHS_BUILD)/src/protobuf/libihs-protobuf.a \
+    $(IHS_BUILD)/src/hid/sdl/libihslib-hid-sdl.a
+# The HID provider's public header plus the SDL version header its build
+# generates.
+IHS_INC := -I$(IHS_SRC)/include -I$(IHS_SRC)/src/hid/sdl/include \
+           -I$(IHS_BUILD)/src/hid/sdl/gen_include
+IHS_DEP_LIBS := -lprotobuf-c -lmbedcrypto
+
 CFLAGS := -Wall -Werror -g
+# -Wno-unknown-pragmas: ihslib's own public hid.h carries a CLion "#pragma ide"
+# that clang does not know, and -Werror would reject it. Everything else stays
+# strict.
+CFLAGS += -Wno-unknown-pragmas
 CFLAGS += -I$(HB)/include -I$(HB)/include/SDL2 -D_REENTRANT -D_THREAD_SAFE
 CFLAGS += $(CHIAKI_INC) -DPCC_ENABLE_CHIAKI
+CFLAGS += $(IHS_INC)
 
 # SDL2_ttf + freetype (text) -> SDL2 core -> libm (openlibm) -> Sce system libs,
 # plus the chiaki engine + its deps. The whole static set is wrapped in a single
@@ -52,10 +77,11 @@ CFLAGS += $(CHIAKI_INC) -DPCC_ENABLE_CHIAKI
 LIBS := -L$(HB)/lib \
         -Wl,--start-group \
         $(CHIAKI_ARCHIVES) $(CHIAKI_DEP_LIBS) $(FFMPEG_LIBS) \
+        $(IHS_ARCHIVES) $(IHS_DEP_LIBS) \
         $(HB)/lib/libSDL2_ttf.a $(HB)/lib/libfreetype.a $(HB)/lib/libSDL2.a \
         -lm \
         -lSceSystemService -lSceUserService -lScePad -lSceAudioOut \
-        -lSceVideoOut -lSceKeyboard -lSceImeDialog \
+        -lSceVideoOut -lSceKeyboard -lSceImeDialog -lSceRandom \
         -Wl,--end-group
 
 # websrv homebrew package layout: /data/homebrew/PCC/{eboot.elf,sce_sys/icon0.png}

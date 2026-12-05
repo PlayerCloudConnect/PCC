@@ -1,0 +1,94 @@
+/* PCC Steam Remote Play (Steam In-Home Streaming).
+ *
+ * The protocol comes from ihslib, built by scripts/build-steam.sh from the
+ * cnapolit fork - upstream discards Steam's current replies, see
+ * docs/steam.md. The flow is three steps, each of which ihslib answers on its
+ * own thread, so the helpers here block and wait:
+ *
+ *   discover    UDP broadcast; a PC running Steam with Remote Play enabled
+ *               answers with its name, address and whether it is in a game
+ *   authorize   pair with a 4-digit PIN that Steam shows on the PC. The host
+ *               then remembers this device, so it is needed once
+ *   request     ask the host to start streaming; it answers with an address
+ *               and a session key, and optionally its own streaming PIN
+ *
+ * Then the session itself, which is where PCC's existing machinery is reused:
+ * ihslib hands over ENCODED video and audio exactly as libchiaki does, so the
+ * frames go into the same FFmpeg decoder and the same blit path, and the audio
+ * into the same SDL device.
+ *
+ * What PCC keeps: steam.dat, holding the device identity (an id and a secret
+ * key) that a paired host recognises. Lose it and every host needs pairing
+ * again, which is why it is generated once and then left alone.
+ */
+#ifndef PCC_STEAM_H
+#define PCC_STEAM_H
+
+#include <stdint.h>
+
+#include <ihslib.h>
+#include <chiaki/log.h>
+
+#include "pcc_settings.h"
+#include "pcc_session.h"       /* PccStreamUi */
+
+#define PCC_STEAM_MAX_HOSTS 8
+#define PCC_STEAM_NAME_MAX  64
+
+typedef struct pcc_steam_host {
+    IHS_HostInfo info;                 /* handed back to ihslib as-is */
+    char name[PCC_STEAM_NAME_MAX];
+    char addr[48];
+    int  games_running;
+} PccSteamHost;
+
+typedef struct pcc_steam {
+    IHS_Client *client;
+    ChiakiLog  *log;
+
+    PccSteamHost hosts[PCC_STEAM_MAX_HOSTS];
+    int count;
+
+    /* Identity. config points into these, so they must outlive it. */
+    uint64_t device_id;
+    uint8_t  secret[32];
+    char     device_name[48];
+    IHS_ClientConfig config;
+
+    /* Callbacks land on ihslib's threads; the blocking helpers spin on these.
+     * 0 = still waiting, 1 = succeeded, -1 = failed. */
+    volatile int auth_state;
+    volatile int stream_state;
+    IHS_AuthorizationResult auth_result;
+    IHS_StreamingResult     stream_result;
+    uint64_t steam_id;
+    IHS_SessionInfo session_info;
+} PccSteam;
+
+/* Load or create the device identity and start the client. */
+int  pcc_steam_init(PccSteam *st, ChiakiLog *log, char *status, int status_sz);
+void pcc_steam_fini(PccSteam *st);
+
+/* Broadcast for `wait_ms` and collect whatever answers. */
+int  pcc_steam_discover(PccSteam *st, int wait_ms, char *status, int status_sz);
+
+/* Pair with host `at` using the PIN Steam shows on the PC. Blocks. */
+int  pcc_steam_authorize(PccSteam *st, int at, const char *pin, int wait_ms,
+                         char *status, int status_sz);
+
+/* Ask host `at` to start streaming. `game_id` 0 streams the host as it is;
+ * otherwise it is a Steam app id to launch. `pin` may be NULL unless the host
+ * asked for one. Fills st->session_info on success. Blocks. */
+int  pcc_steam_request(PccSteam *st, int at, const PccSettings *set,
+                       uint64_t game_id, const char *pin, int wait_ms,
+                       char *status, int status_sz);
+
+/* True if the last request failed only because the host wants a PIN. */
+int  pcc_steam_wants_pin(const PccSteam *st);
+
+/* Run the stream from the session just requested. Blocks until the host ends
+ * it or the user holds L1+R1+Touchpad. */
+int  pcc_steam_stream(PccSteam *st, const PccSettings *set,
+                      const PccStreamUi *ui, char *status, int status_sz);
+
+#endif /* PCC_STEAM_H */
