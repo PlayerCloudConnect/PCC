@@ -54,6 +54,24 @@ static void import_legacy_account(PccSettings *s)
     fclose(f);
 }
 
+void pcc_settings_sweep_legacy(const PccSettings *s)
+{
+    /* Nothing has read pin.txt since 1.0, and it holds a spent Link Device
+     * PIN, so it goes unconditionally. */
+    unlink(LEGACY_PIN_PATH);
+
+    if (access(LEGACY_ACCOUNT_PATH, F_OK) != 0) {
+        return;   /* already migrated: nothing to write, nothing to delete */
+    }
+    /* account_id.txt may still be the only copy of the ID. Write it into
+     * settings.cfg first; pcc_settings_save() removes the side files once
+     * that has succeeded. If the ID did not survive the import, leave the
+     * file alone rather than destroy the only copy. */
+    if (s->account_id[0]) {
+        pcc_settings_save(s);
+    }
+}
+
 int pcc_settings_load(PccSettings *s)
 {
     pcc_settings_defaults(s);

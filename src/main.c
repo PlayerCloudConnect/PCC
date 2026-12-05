@@ -32,7 +32,7 @@
 #include "pcc_hosts.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.1.1"
+#define PCC_VERSION "1.1.2"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -268,6 +268,7 @@ int main(void)
 
     PccSettings set;
     pcc_settings_load(&set);
+    pcc_settings_sweep_legacy(&set);
 
     PccHostStore store;
     pcc_hosts_load(&store);

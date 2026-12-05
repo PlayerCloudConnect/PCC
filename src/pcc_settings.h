@@ -26,6 +26,12 @@ int  pcc_settings_load(PccSettings *s);
 /* Write settings.cfg. Returns 0 on success. */
 int  pcc_settings_save(const PccSettings *s);
 
+/* Finish the pre-1.1 migration: delete the side files that settings.cfg
+ * replaced, so a spent PIN and a second copy of the Account ID are not left
+ * on the console. Call once after pcc_settings_load(). Keeps
+ * account_id.txt if it is still the only copy of the ID. */
+void pcc_settings_sweep_legacy(const PccSettings *s);
+
 /* Human-readable value of row `i` into buf; `nrows` rows exist. Cross/Left/
  * Right on a row calls pcc_settings_cycle(). */
 #define PCC_SETTINGS_ROWS 6
