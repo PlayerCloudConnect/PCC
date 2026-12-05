@@ -37,12 +37,13 @@ LDLIBS := -Wl,--start-group \
           -Wl,--end-group
 
 HTTPS_ELF := httpsprobe.elf
+AUTH_ELF  := authprobe.elf
 
 # The auth chain's own dependencies: libcurl and the TLS stack, with the
 # transitive set pulled from pkg-config exactly as PCC's own Makefile does.
 CURL_LIBS := $(shell $(PS5_PAYLOAD_SDK)/bin/prospero-pkg-config --static --libs libcurl openssl)
 
-all: $(ELF) $(HTTPS_ELF)
+all: $(ELF) $(HTTPS_ELF) $(AUTH_ELF)
 
 $(ELF): main.cpp
 	$(CXX) $(CXXFLAGS) -o $@ $^ -L$(SDK_HB)/lib $(LDLIBS)
@@ -55,8 +56,15 @@ $(HTTPS_ELF): https.c
 	    -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl \
 	    -Wl,--end-group
 
+# The sign-in chain: curl for the four services, json-c for their bodies.
+$(AUTH_ELF): auth.c
+	$(CC) -Wall -Werror -g -I$(SDK_HB)/include -o $@ $^ \
+	    -L$(SDK_HB)/lib -Wl,--start-group $(CURL_LIBS) -ljson-c \
+	    -lSceSystemService -lSceUserService -lSceNet -lSceNetCtl \
+	    -Wl,--end-group
+
 clean:
-	rm -f $(ELF) $(HTTPS_ELF)
+	rm -f $(ELF) $(HTTPS_ELF) $(AUTH_ELF)
 
 run: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)
