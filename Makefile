@@ -143,6 +143,13 @@ $(ELF): $(OBJS) $(CXXOBJS) $(FFDEC_OBJ) $(QR_OBJ) $(RTC_ARCHIVES)
 	$(CXX) $(CFLAGS) -o $@ $(OBJS) $(CXXOBJS) $(FFDEC_OBJ) $(QR_OBJ) \
 	    -Wl,--start-group $(RTC_ARCHIVES) -Wl,--end-group $(LIBS)
 
+# A distributable archive: the PCC folder at the top, so extracting it into
+# /data/homebrew puts everything where websrv looks. websrv documents no
+# package format and no manifest, and the Prospero/Padrino store formats are
+# undocumented, so none is invented here. See scripts/release.py.
+release: package
+	python3 scripts/release.py
+
 clean:
 	rm -f $(ELF)
 	rm -rf dist $(BUILD)

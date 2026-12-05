@@ -4,7 +4,7 @@
     "attribute2": 0,
     "attribute3": 0,
     "contentId": "IV0000-KEEP00001_00-PCC0000000000000",
-    "contentVersion": "01.050.001",
+    "contentVersion": "01.009.000",
     "localizedParameters": {
         "defaultLanguage": "en-US",
         "en-US": {
@@ -12,8 +12,8 @@
         }
     },
     "titleId": "KEEP00001",
-    "version": "01.00",
-    "masterVersion": "01.00",
+    "version": "01.09",
+    "masterVersion": "01.09",
     "pubtoolInfo": "PCC: original clean-room PS5 game-streaming client (Remote Play)",
     "requiredSystemSoftwareVersion": "05.500.000"
 }
