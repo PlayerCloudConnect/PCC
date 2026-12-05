@@ -102,17 +102,65 @@ compute queue faults for us where it works for them. A native PCC is exactly
 the experiment that was missing. Nothing promises it works — but every stream
 PCC runs is decoded on the CPU today, so it is worth the attempt.
 
-## Still unknown
+## Both unknowns, answered
 
-- **How a submission is packaged.** The receipt proves a sha256 of *something*
-  downloaded, and the install lands in `/data/homebrew/<titleId>/`, but what
-  the store fetches — a zip, a tar, something else — is not visible from the
-  receipts alone.
-- **Who allocates a titleId.** Every homebrew app sits in `PPSA99xxx` and
-  `catalogId` carries an author handle, which suggests the store maintainer
-  assigns both. Twenty-four are in use on this console, which is a collision
-  hint and not an allocation. Squatting a number without asking would be a
-  poor way to join someone else's registry.
+The store's own cache gave up the catalogue schema:
 
-Both of those want a question to whoever runs the store rather than more
-reading.
+```json
+{"titleid":"PPSA01153","status":"available","name":"OliSe Player",
+ "kind":"app","author":"Marice","version":"02.001.000",
+ "content_version":"02.001.000","format":"zip","size":12456020,
+ "icon_small":"https://blackbearreloaded.github.io/ps5-homebrew-catalog/...",
+ "sandbox":"leaves"}
+```
+
+`format: "zip"`, and that URL is a public repository - so the whole process is
+documented after all, just not anywhere a search for "PS5 homebrew package
+format" would find it. From its README:
+
+1. Package the app as a **`.zip` of its app folder**, the only format accepted.
+2. Publish it in a **GitHub release of a public repository**, tagged with the
+   app's version.
+3. Open a pull request adding `apps/<TITLEID>.json`: `titleid`, `name`,
+   `kind`, `author`, `source_repo`, `artifact_url`, `icon_url`.
+4. Automation verifies the record, the publisher, the release and its tag, the
+   sha256 from GitHub's own digest, and the icon. A daily health check
+   re-verifies every listed release.
+
+The catalogue stores no binaries: downloads come from the developer's own
+release, pinned by sha256. `make release` already produces exactly that
+artefact and its checksum.
+
+**Title IDs are first come, first served** and self-reserved - add
+`apps/<TITLEID>.json` and it is yours; a clash is listed as
+`apps/<TITLEID>-<owner>.json`. Nobody has to allocate one, which is the
+opposite of what the receipts suggested.
+
+## The one requirement PCC does not meet
+
+> **Native apps only.** Every listing is an application built for the PS5 that
+> installs as a title with its own title ID (`eboot.bin` and `sce_sys/`). ELF
+> payloads, PS4 packages, backports, emulator ROMs and web pages aren't
+> listed.
+
+That is explicit, and it rules out the middle option. A small native
+`eboot.bin` that chain-loads PCC's payload would still be a payload app in
+substance, and the rule names ELF payloads as excluded. So there is no
+shortcut: being listed means the full native port, with everything PCC links
+rebuilt against the native target rather than the payload sysroot.
+
+What a store app actually contains, measured, is the size of that job:
+
+```
+PPSA99350 (SteamRemotePlay)
+  eboot.bin     1,483,590 bytes
+  sce_module/   libc.prx
+```
+
+A 1.4 MB fake-signed eboot linking the system's own libc, against PCC's 43 MB
+of statically linked SDL2, FFmpeg, OpenSSL, libchiaki, libdatachannel and
+ihslib - all built for the payload environment.
+
+One other thing needed either way: a **public GitHub repository**, since the
+catalogue points at a release in one and verifies the publisher. PCC's history
+is local only.
