@@ -17,6 +17,9 @@
 #define PCC_CHARSET_DIGITS "0123456789"
 #define PCC_CHARSET_BASE64 \
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+/* For a PSN sign-in token: alphanumeric, and the two URL-safe extras. */
+#define PCC_CHARSET_TOKEN \
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 /* Render one line of white text (caller frees); NULL-safe on `f`. */
 SDL_Surface *pcc_ui_render(TTF_Font *f, const char *str);

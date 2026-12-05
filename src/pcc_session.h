@@ -20,6 +20,7 @@
 #include "pcc_discovery.h"
 #include "pcc_hosts.h"
 #include "pcc_settings.h"
+#include "pcc_cloud.h"
 
 /* Everything the stream needs to draw on screen and read the pad. */
 typedef struct pcc_stream_ui {
@@ -37,5 +38,12 @@ typedef struct pcc_stream_ui {
 int pcc_session_stream(ChiakiLog *log, const PccHost *host, const PccHostEntry *reg,
                        const PccSettings *set, const PccStreamUi *ui,
                        char *status, int status_sz);
+
+/* The same stream, fed by a provisioned cloud session instead of a console
+ * on the LAN. The provisioning result stands in for the registration keys,
+ * so nothing needs pairing. Same controls, same overlay, same exit combo. */
+int pcc_session_stream_cloud(ChiakiLog *log, const PccCloudSession *cloud,
+                             const PccSettings *set, const PccStreamUi *ui,
+                             char *status, int status_sz);
 
 #endif /* PCC_SESSION_H */

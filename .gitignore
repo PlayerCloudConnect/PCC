@@ -29,3 +29,4 @@ Thumbs.db
 
 # build artefacts from the probe tools
 tools/*/*.elf
+cloudcache/

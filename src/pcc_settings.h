@@ -18,6 +18,7 @@ typedef struct pcc_settings {
     int show_stats;   /* overlay FPS/codec/loss while streaming */
     int dualsense;    /* rumble + lightbar passthrough from the host */
     char account_id[64];  /* base64 PSN Account ID (needed to register) */
+    char npsso[80];       /* PSN sign-in token, for cloud streaming only */
 } PccSettings;
 
 void pcc_settings_defaults(PccSettings *s);

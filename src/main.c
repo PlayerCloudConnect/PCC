@@ -34,9 +34,10 @@
 #include "pcc_settings.h"
 #include "pcc_hosts.h"
 #include "pcc_caps.h"
+#include "pcc_cloud.h"
 #include "pcc_ui.h"
 
-#define PCC_VERSION "1.2.1"
+#define PCC_VERSION "1.3.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -89,21 +90,25 @@ static const char *MENU[] = {
 };
 #define NITEMS ((int)(sizeof(MENU) / sizeof(MENU[0])))
 
-/* Settings rows = the stream profile rows plus the Account ID row. */
-#define SET_ROWS (PCC_SETTINGS_ROWS + 1)
+/* Settings rows = the stream profile rows, then the two credentials. */
+#define SET_ROWS (PCC_SETTINGS_ROWS + 2)
 #define SET_ROW_ACCOUNT PCC_SETTINGS_ROWS
+#define SET_ROW_NPSSO   (PCC_SETTINGS_ROWS + 1)
 
 static const char *CLOUD_TEXT[] = {
-    "Remote Play (PS5 / PS4 on your LAN)        active - use the Remote Play menu",
+    "PlayStation Plus cloud streaming",
     "",
-    "PlayStation Plus cloud streaming           not implemented",
+    "This launches a game on Sony's hardware instead of a console of your own,",
+    "so it needs a PS Plus Premium plan and a PSN sign-in token (NPSSO), which",
+    "you set in Settings. Your streamable titles come from your own account.",
+    "",
+    "Decoding is still software, so a cloud 1080p60 stream faces the same",
+    "ceiling as Remote Play does. 720p is the safer setting.",
+    "",
     "Steam Remote Play / Steam Link             not implemented",
     "Xbox Cloud Gaming                          not implemented",
     "",
-    "Each of these is a pluggable backend behind one UI. Only the Remote Play",
-    "backend exists today; the others are planned, not hidden behind a flag.",
-    "",
-    "Circle: back",
+    "R1: load my games   Square: reload   Circle: back",
 };
 #define NCLOUD ((int)(sizeof(CLOUD_TEXT) / sizeof(CLOUD_TEXT[0])))
 
@@ -227,6 +232,51 @@ static void host_view_scan(HostView *hv, ChiakiLog *log, const PccHostStore *sto
     pcc_notify(m);
 }
 
+/* ----- cloud services -------------------------------------------------- */
+
+/* The titles this account can stream, fetched on demand. The list can be
+ * longer than the screen, so only a window of it is drawn. */
+#define CLOUD_VISIBLE 10
+
+typedef struct cloud_view {
+    PccCloudCatalog cat;
+    int sel;
+    int fetched;
+    SDL_Surface *rows[PCC_CLOUD_MAX_TITLES];
+    SDL_Surface *result;
+} CloudView;
+
+/* Both cloud calls block on the network, so they repaint through this while
+ * they work rather than leaving a frozen screen. */
+typedef struct cloud_ui_ctx {
+    SDL_Window  *win;
+    SDL_Surface *titleTx;
+    TTF_Font    *font;
+} CloudUiCtx;
+
+static void cloud_progress(const char *message, void *user)
+{
+    CloudUiCtx *c = user;
+    pcc_ui_busy(c->win, c->titleTx, c->font, message);
+    pcc_notify(message);
+}
+
+static void cloud_view_build(CloudView *cv, TTF_Font *f)
+{
+    free_surfaces(cv->rows, PCC_CLOUD_MAX_TITLES);
+    for (int i = 0; i < cv->cat.count && i < PCC_CLOUD_MAX_TITLES; i++) {
+        const PccCloudTitle *ti = &cv->cat.t[i];
+        char line[200];
+        snprintf(line, sizeof line, "%-44.44s  %-4s  %s", ti->name,
+                 ti->platform[0] ? ti->platform : "-",
+                 ti->plus_catalog ? "Plus catalogue" : (ti->owned ? "owned" : ""));
+        cv->rows[i] = pcc_ui_render(f, line);
+    }
+    if (cv->sel >= cv->cat.count) {
+        cv->sel = cv->cat.count > 0 ? cv->cat.count - 1 : 0;
+    }
+}
+
 /* ----- paired devices --------------------------------------------------- */
 
 /* The host list can only offer what answered discovery, so a console that is
@@ -268,6 +318,12 @@ static void settings_build_rows(const PccSettings *set, TTF_Font *f,
     /* Shown masked on purpose: this screen can end up on a stream. */
     values[SET_ROW_ACCOUNT] = pcc_ui_render(f,
         set->account_id[0] ? "set (Cross to change)" : "not set (Cross to enter)");
+    labels[SET_ROW_NPSSO] = pcc_ui_render(f, "PSN token for cloud (NPSSO)");
+    values[SET_ROW_NPSSO] = pcc_ui_render(f,
+        set->npsso[0] ? (pcc_cloud_npsso_plausible(set->npsso)
+                         ? "set (Cross to change)"
+                         : "set, but looks wrong (Cross to redo)")
+                      : "not set (Cross to enter)");
 }
 
 int main(void)
@@ -420,6 +476,9 @@ int main(void)
 
     PairedView pv;
     memset(&pv, 0, sizeof pv);
+
+    CloudView cv;
+    memset(&cv, 0, sizeof cv);
 
     while (running) {
         SDL_Event e;
@@ -639,7 +698,7 @@ int main(void)
                 } else if (b == BTN_DPDOWN) {
                     setSel = (setSel + 1) % SET_ROWS;
                 } else if (b == BTN_DPLEFT || b == BTN_DPRIGHT
-                           || (b == BTN_CROSS && setSel != SET_ROW_ACCOUNT)) {
+                           || (b == BTN_CROSS && setSel < PCC_SETTINGS_ROWS)) {
                     pcc_settings_cycle(&set, setSel, (b == BTN_DPLEFT) ? -1 : 1,
                                        &limits);
                     settings_dirty = 1;
@@ -651,6 +710,18 @@ int main(void)
                                      "Your PSN Account ID (base64, from your PSN profile)",
                                      PCC_CHARSET_BASE64, 24, acc, sizeof acc)) {
                         snprintf(set.account_id, sizeof set.account_id, "%s", acc);
+                        settings_dirty = 1;
+                        settings_build_rows(&set, fItem, setLabelTx, setValueTx);
+                    }
+                } else if (b == BTN_CROSS && setSel == SET_ROW_NPSSO) {
+                    /* Long to type on a D-pad, but it is a credential: it is
+                     * entered here and kept on the console, nowhere else. */
+                    char tok[80] = { 0 };
+                    snprintf(tok, sizeof tok, "%s", set.npsso);
+                    if (pcc_ui_entry(win, fItem, titleTx,
+                                     "PSN sign-in token (NPSSO) for cloud streaming",
+                                     PCC_CHARSET_TOKEN, 72, tok, sizeof tok)) {
+                        snprintf(set.npsso, sizeof set.npsso, "%s", tok);
                         settings_dirty = 1;
                         settings_build_rows(&set, fItem, setLabelTx, setValueTx);
                     }
@@ -666,7 +737,55 @@ int main(void)
                 continue;
             }
 
-            /* ---- cloud services / about ---- */
+            /* ---- cloud services ---- */
+            if (view == VIEW_CLOUD) {
+                CloudUiCtx cui = { win, titleTx, fItem };
+                if (b == BTN_R1 || b == BTN_SQUARE) {
+                    char st[200] = { 0 };
+                    if (pcc_cloud_catalog_fetch(&chiaki_log_obj, set.npsso,
+                                                b == BTN_SQUARE, &cv.cat,
+                                                cloud_progress, &cui,
+                                                st, sizeof st) == 0) {
+                        cv.fetched = 1;
+                        cv.sel = 0;
+                    }
+                    cloud_view_build(&cv, fSmall);
+                    if (cv.result) {
+                        SDL_FreeSurface(cv.result);
+                    }
+                    cv.result = pcc_ui_render(fItem, st);
+                    pcc_notify(st);
+                } else if (b == BTN_DPUP && cv.cat.count > 0) {
+                    cv.sel = (cv.sel - 1 + cv.cat.count) % cv.cat.count;
+                } else if (b == BTN_DPDOWN && cv.cat.count > 0) {
+                    cv.sel = (cv.sel + 1) % cv.cat.count;
+                } else if (b == BTN_CROSS && cv.cat.count > 0) {
+                    char st[200] = { 0 };
+                    PccCloudSession cs;
+                    if (pcc_cloud_provision(&chiaki_log_obj, set.npsso, &cv.cat,
+                                            &cv.cat.t[cv.sel], &set, &cs,
+                                            cloud_progress, &cui,
+                                            st, sizeof st) == 0) {
+                        pcc_ui_busy(win, titleTx, fItem,
+                                    "Connecting...  (hold L1+R1+Touchpad to leave the stream)");
+                        PccStreamUi sui = { win, pad, fItem, fSmall, titleTx };
+                        pcc_session_stream_cloud(&chiaki_log_obj, &cs, &set,
+                                                 &sui, st, sizeof st);
+                        pcc_cloud_session_fini(&cs);
+                        s = SDL_GetWindowSurface(win);
+                    }
+                    if (cv.result) {
+                        SDL_FreeSurface(cv.result);
+                    }
+                    cv.result = pcc_ui_render(fItem, st);
+                    pcc_notify(st);
+                } else if (b == BTN_CIRCLE) {
+                    view = VIEW_MENU;
+                }
+                continue;
+            }
+
+            /* ---- about ---- */
             if (b == BTN_CIRCLE || b == BTN_CROSS) {
                 view = VIEW_MENU;
             }
@@ -809,9 +928,53 @@ int main(void)
                 }
             }
         } else if (view == VIEW_CLOUD) {
-            for (int i = 0; i < NCLOUD; i++) {
-                pcc_ui_blit(s, cloudTx[i], 200, 220 + i * 46);
+            if (!cv.fetched) {
+                for (int i = 0; i < NCLOUD; i++) {
+                    pcc_ui_blit(s, cloudTx[i], 200, 220 + i * 46);
+                }
+                if (!set.npsso[0] && fItem) {
+                    SDL_Surface *w = pcc_ui_render(fItem,
+                        "No NPSSO set yet - Settings, bottom row.");
+                    if (w) {
+                        pcc_ui_blit(s, w, 200, SCR_H - 200);
+                        SDL_FreeSurface(w);
+                    }
+                }
+            } else {
+                char hdr[200];
+                snprintf(hdr, sizeof hdr,
+                         "%d streamable title%s   Cross: play   R1/Square: reload   Circle: back",
+                         cv.cat.count, cv.cat.count == 1 ? "" : "s");
+                SDL_Surface *h = pcc_ui_render(fSmall, hdr);
+                if (h) {
+                    pcc_ui_blit(s, h, x - 180, y0 - 40);
+                    SDL_FreeSurface(h);
+                }
+                /* Keep the selection inside a scrolling window. */
+                int first = cv.sel - CLOUD_VISIBLE / 2;
+                if (first > cv.cat.count - CLOUD_VISIBLE) {
+                    first = cv.cat.count - CLOUD_VISIBLE;
+                }
+                if (first < 0) {
+                    first = 0;
+                }
+                for (int i = first; i < cv.cat.count && i < first + CLOUD_VISIBLE; i++) {
+                    int y = y0 + 20 + (i - first) * 56;
+                    if (i == cv.sel) {
+                        SDL_Rect hiRow = { x - 192, y - 6, rowW + 384, 52 };
+                        SDL_FillRect(s, &hiRow, rowSel);
+                    }
+                    pcc_ui_blit(s, cv.rows[i], x - 180, y);
+                }
+                if (cv.cat.warning[0] && fSmall) {
+                    SDL_Surface *w = pcc_ui_render(fSmall, cv.cat.warning);
+                    if (w) {
+                        pcc_ui_blit(s, w, x - 180, SCR_H - 190);
+                        SDL_FreeSurface(w);
+                    }
+                }
             }
+            pcc_ui_blit(s, cv.result, x - 180, SCR_H - 140);
         } else if (view == VIEW_ABOUT) {
             for (int i = 0; i < NABOUT; i++) {
                 pcc_ui_blit(s, aboutTx[i], 200, 200 + i * 46);
@@ -837,6 +1000,8 @@ int main(void)
     if (hv.result) SDL_FreeSurface(hv.result);
     free_surfaces(pv.rows, PCC_HOSTS_MAX);
     if (pv.result) SDL_FreeSurface(pv.result);
+    free_surfaces(cv.rows, PCC_CLOUD_MAX_TITLES);
+    if (cv.result) SDL_FreeSurface(cv.result);
     if (fItem) TTF_CloseFont(fItem);
     if (fSmall) TTF_CloseFont(fSmall);
     if (have_text) TTF_Quit();

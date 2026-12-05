@@ -66,7 +66,7 @@ Three problems this solves, and why streaming is the right shape for each:
 
 Phases 0–4 are done: the payload builds, boots, draws its own UI, discovers
 consoles on the LAN, pairs with them, and streams live video + audio with full
-controller feedback. Current version: **1.2.1**.
+controller feedback. Current version: **1.3.0**.
 
 | Done | |
 |---|---|
@@ -80,6 +80,7 @@ controller feedback. Current version: **1.2.1**.
 | Input | full DualSense up (touchpad + motion), rumble + lightbar down |
 | Settings | resolution, fps, codec, bitrate, stats overlay, pad feedback |
 | Capability limits | 1080p60 by default, offered only within what the display and host can do |
+| PS Plus cloud | catalogue + provisioning + stream, built but unproven (needs Premium) |
 
 **Next, in order of payoff**
 
@@ -91,8 +92,10 @@ controller feedback. Current version: **1.2.1**.
    probe that establishes this is `tools/vdecprobe`.
 2. **Audio/video sync.** Frames are presented as they decode; there is no
    presentation clock yet.
-3. **Cloud backends.** PS Plus cloud, then Steam and Xbox Cloud, each behind
-   the same UI. The Cloud Services screen says plainly that none exist yet.
+3. **Cloud backends.** PS Plus cloud streaming is now built - see below - but
+   has not yet been run against a Premium account, so treat it as unproven.
+   Steam and Xbox Cloud remain unimplemented, and the Cloud Services screen
+   says so.
 4. **Store packaging polish** for the Prospero Homebrew Store release.
 
 ## Deploying to the console
@@ -170,6 +173,38 @@ hand-editable) and `hosts.dat` (pairing records). The pre-1.1 side files
 then deleted, so a credential lives in one place only and unpairing really
 removes it.
 
+## PlayStation Plus cloud streaming
+
+Remote Play connects to a console you own; cloud streaming launches a title on
+Sony's hardware. Two libchiaki calls do the heavy lifting, and
+`src/pcc_cloud.c` wraps them:
+
+| | |
+|---|---|
+| `chiaki_cloudcatalog_fetch_unified()` | your streamable titles, as JSON |
+| `chiaki_cloud_provision_session()` | one title becomes a server address plus a launch spec |
+
+The provisioning result maps field for field onto the `cloud_*` members of
+`ChiakiConnectInfo`, so a provisioned session rides PCC's existing video, audio
+and input path unchanged - `pcc_session_stream_cloud()` and
+`pcc_session_stream()` share one stream loop that knows nothing about where the
+stream came from.
+
+To use it you need a **PS Plus Premium** plan (it is also region-limited) and an
+**NPSSO**: a PlayStation sign-in token you obtain in a browser and type into
+Settings. Then Cloud Services → **R1** to load your games, **Cross** to play
+one. Titles that report as not streamable are left out of the list, since
+ownership and cloud availability are independent.
+
+Both calls block on the network, so they repaint a progress message while they
+work and give up after 60 seconds rather than freeze the UI. Cloud streaming
+takes 720p or 1080p only, not PCC's full ladder, so the profile is mapped onto
+whichever is closer - and since decoding is still software, a cloud 1080p60
+stream meets the same ceiling Remote Play does.
+
+**Status: built, compiles, deploys, and has never been run against a real
+Premium account.** Nothing about it is proven.
+
 ## Privacy & credentials
 
 - **No credentials ever live in this repo.** No PSN password, NPSSO, token or
@@ -179,6 +214,10 @@ removes it.
 - The Account ID is stored only in `settings.cfg` on the console, and the
   Settings screen shows it as "set" rather than printing it — that screen can
   end up on a stream.
+- The **NPSSO** is treated the same way: typed on the console, stored only in
+  `settings.cfg`, never printed, and shown only as "set". It is a sign-in
+  token, so treat it like a password — anyone holding it can act as your PSN
+  account until it expires.
 - `.gitignore` excludes build output and any local config/token files.
 
 ## Legal posture

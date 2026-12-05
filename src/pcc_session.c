@@ -307,18 +307,57 @@ static void stats_draw(Stats *st, SDL_Window *win)
 
 /* ----- the stream -------------------------------------------------------- */
 
-int pcc_session_stream(ChiakiLog *log, const PccHost *host, const PccHostEntry *reg,
-                       const PccSettings *set, const PccStreamUi *ui,
-                       char *status, int status_sz)
+/* Cloud sessions carry no registration: the launch spec and handshake key
+ * that provisioning returned take the place of a console's RP keys, and the
+ * rest of the cloud_* fields are the transport hints Sony gave us. */
+static void build_cloud_connect_info(const PccCloudSession *cs,
+                                     const PccSettings *set,
+                                     ChiakiConnectInfo *info,
+                                     ChiakiCodec *codec_out)
 {
-    if (status_sz > 0) {
-        status[0] = '\0';   /* so the exit path can tell "already explained" */
+    memset(info, 0, sizeof *info);
+    info->ps5 = true;
+    info->host = cs->result.server_ip;
+    info->service_type = cs->is_pscloud ? CHIAKI_SERVICE_TYPE_PSCLOUD
+                                        : CHIAKI_SERVICE_TYPE_PSNOW;
+    info->cloud_launch_spec = cs->result.launch_spec;
+    info->cloud_handshake_key = cs->result.handshake_key;
+    info->cloud_session_id = cs->result.session_id;
+    info->cloud_port = (uint16_t)cs->result.server_port;
+    info->cloud_psn_wrapper_type = cs->result.psn_wrapper_type;
+    info->cloud_mtu_in = cs->result.mtu_in;
+    info->cloud_mtu_out = cs->result.mtu_out;
+    info->cloud_rtt_us = cs->result.rtt_us;
+
+    /* Cloud streaming is 720 or 1080 only, not PCC's full ladder. */
+    chiaki_connect_video_profile_preset(&info->video_profile,
+        res_preset(set->res >= 1080 ? 1080 : 720),
+        (set->fps == 30) ? CHIAKI_VIDEO_FPS_PRESET_30 : CHIAKI_VIDEO_FPS_PRESET_60);
+    info->video_profile.codec = set->codec ? CHIAKI_CODEC_H265 : CHIAKI_CODEC_H264;
+    if (set->bitrate > 0) {
+        info->video_profile.bitrate = (unsigned int)set->bitrate;
     }
+    info->video_profile_auto_downgrade = true;
+    info->enable_keyboard = false;
+    info->enable_dualsense = set->dualsense ? true : false;
+    info->enable_idr_on_fec_failure = true;
 
-    ChiakiConnectInfo info;
-    ChiakiCodec codec = CHIAKI_CODEC_H264;
-    build_connect_info(host, reg, set, &info, &codec);
+    if (set->account_id[0]) {
+        size_t sz = CHIAKI_PSN_ACCOUNT_ID_SIZE;
+        chiaki_base64_decode(set->account_id, strlen(set->account_id),
+                             info->psn_account_id, &sz);
+    }
+    if (codec_out) {
+        *codec_out = info->video_profile.codec;
+    }
+}
 
+/* Shared by both entry points: everything from here on is codec, display
+ * and input, and knows nothing about where the stream came from. */
+static int stream_run(ChiakiLog *log, ChiakiConnectInfo *info, ChiakiCodec codec,
+                      const PccSettings *set, const PccStreamUi *ui,
+                      char *status, int status_sz)
+{
     StreamCtx ctx;
     memset(&ctx, 0, sizeof ctx);
     ctx.lock = SDL_CreateMutex();
@@ -348,7 +387,7 @@ int pcc_session_stream(ChiakiLog *log, const PccHost *host, const PccHostEntry *
     int direct_input = (pcc_input_open(&in) == 0);
 
     ChiakiSession session;
-    if (chiaki_session_init(&session, &info, log) != CHIAKI_ERR_SUCCESS) {
+    if (chiaki_session_init(&session, info, log) != CHIAKI_ERR_SUCCESS) {
         snprintf(status, status_sz, "Session init failed");
         chiaki_opus_decoder_fini(&opus);
         chiaki_ffmpeg_decoder_fini(&decoder);
@@ -573,4 +612,36 @@ int pcc_session_stream(ChiakiLog *log, const PccHost *host, const PccHostEntry *
     }
     SDL_DestroyMutex(ctx.lock);
     return rc;
+}
+
+int pcc_session_stream(ChiakiLog *log, const PccHost *host, const PccHostEntry *reg,
+                       const PccSettings *set, const PccStreamUi *ui,
+                       char *status, int status_sz)
+{
+    if (status_sz > 0) {
+        status[0] = '\0';   /* so the exit path can tell "already explained" */
+    }
+
+    ChiakiConnectInfo info;
+    ChiakiCodec codec = CHIAKI_CODEC_H264;
+    build_connect_info(host, reg, set, &info, &codec);
+    return stream_run(log, &info, codec, set, ui, status, status_sz);
+}
+
+int pcc_session_stream_cloud(ChiakiLog *log, const PccCloudSession *cloud,
+                             const PccSettings *set, const PccStreamUi *ui,
+                             char *status, int status_sz)
+{
+    if (status_sz > 0) {
+        status[0] = '\0';
+    }
+    if (!cloud || !cloud->valid) {
+        snprintf(status, status_sz, "No provisioned cloud session");
+        return -1;
+    }
+
+    ChiakiConnectInfo info;
+    ChiakiCodec codec = CHIAKI_CODEC_H264;
+    build_cloud_connect_info(cloud, set, &info, &codec);
+    return stream_run(log, &info, codec, set, ui, status, status_sz);
 }

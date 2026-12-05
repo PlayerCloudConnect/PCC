@@ -104,6 +104,9 @@ int pcc_settings_load(PccSettings *s)
         else if (strcmp(k, "account_id") == 0) {
             snprintf(s->account_id, sizeof s->account_id, "%s", v);
         }
+        else if (strcmp(k, "npsso") == 0) {
+            snprintf(s->npsso, sizeof s->npsso, "%s", v);
+        }
     }
     fclose(f);
 
@@ -140,6 +143,7 @@ int pcc_settings_save(const PccSettings *s)
     fprintf(f, "show_stats=%d\n", s->show_stats);
     fprintf(f, "dualsense=%d\n",  s->dualsense);
     fprintf(f, "account_id=%s\n", s->account_id);
+    fprintf(f, "npsso=%s\n", s->npsso);
     fclose(f);
     /* settings.cfg now holds everything the pre-1.1 side files did. Drop them:
      * account_id.txt would be a second copy of the ID, and pin.txt is a spent
