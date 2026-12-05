@@ -41,7 +41,7 @@
 #include "pcc_ui.h"
 #include "pcc_xbox.h"
 
-#define PCC_VERSION "1.7.0"
+#define PCC_VERSION "1.7.1"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -117,7 +117,7 @@ static const char *CLOUD_TEXT[] = {
     "ceiling as Remote Play does. 720p is the safer setting.",
     "",
     "Steam Remote Play / Steam Link             see the Steam menu",
-    "Xbox Cloud Gaming                          not implemented",
+    "Xbox Cloud Gaming                          see the Xbox Cloud menu",
     "",
     "R1: load my games   Square: reload   Circle: back",
     "",
@@ -149,7 +149,7 @@ static const char *HELP_TEXT[] = {
     "lapse after roughly two months; redo it when cloud streaming stops working.",
     "Treat it like a password: it can act as your account until it expires.",
     "",
-    "Steam Remote Play (built, not yet proven).  No token. On the PC: Steam >",
+    "Steam Remote Play (works now).  No token. On the PC: Steam >",
     "Settings > Remote Play > Enable Remote Play. In PCC: Steam > R1 finds the PC,",
     "Square starts pairing and shows a 4-digit PIN - type THAT into Steam on the",
     "PC under Settings > Remote Play > Pair Steam Link. Then Cross to play.",
@@ -158,8 +158,17 @@ static const char *HELP_TEXT[] = {
     "set on the PC and the client gives on every connect. If a host asks for it,",
     "PCC prompts for it when streaming starts.",
     "",
-    "Xbox Cloud Gaming (not implemented).  Would need a Microsoft account sign-in",
-    "and a Game Pass Ultimate plan.",
+    "Xbox Cloud Gaming (sign-in and browsing work; streaming does not yet).",
+    "No token to fetch by hand: Xbox Cloud > Cross shows a short code and a QR",
+    "on screen. Scan the QR with a phone, or go to microsoft.com/link and type",
+    "the code. The sign-in is kept on this console, so it is asked for once;",
+    "Square on that screen forgets it again.",
+    "",
+    "Triangle then opens the game grid. The whole xCloud catalogue is browsable;",
+    "an accent bar marks the ones your account can play, which needs Game Pass",
+    "Ultimate for anything beyond games you own outright. Cross does not launch",
+    "yet - the connection to Microsoft is made and encrypted, but the data",
+    "channels fault before a stream starts.",
     "",
     "Circle: back",
 };
