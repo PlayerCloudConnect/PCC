@@ -87,15 +87,9 @@ static void build_plate(PccHome *h)
 {
     SDL_Surface *p = h->plate;
 
-    /* The marquee: two neon halves with a lit top edge and a shadowed base,
-     * which is what makes it read as a sign rather than a colour bar. */
-    fill(p, 0, 0, PCC_SCR_W / 2, HDR_H, rgb(p, C_BLUE));
-    fill(p, PCC_SCR_W / 2, 0, PCC_SCR_W / 2, HDR_H, rgb(p, C_MAGENTA));
-    fill(p, 0, HDR_H - 10, PCC_SCR_W, 10, rgb(p, 0x00, 0x00, 0x00));
-
-    /* Brass, which the room already has in its handrails. */
-    fill(p, 0, HDR_H + 6, PCC_SCR_W, 6, rgb(p, C_BRASS));
-    fill(p, 0, HDR_H + 12, PCC_SCR_W, 4, rgb(p, C_BRASS_LO));
+    /* No header bar. A slab of colour across the top fought the room, and
+     * the ceiling in the photograph is the best part of it. The branding
+     * lives in the credit line along the bottom instead. */
 
     /* A strip behind the rail, so the icons stay legible wherever the room
      * happens to be bright behind them. */
@@ -134,7 +128,7 @@ static void build_plate(PccHome *h)
     }
 }
 
-int pcc_home_init(PccHome *h)
+int pcc_home_init(PccHome *h, SDL_Surface *screen)
 {
     memset(h, 0, sizeof *h);
     h->sel_cached = -1;
@@ -145,13 +139,16 @@ int pcc_home_init(PccHome *h)
                BG_PATH);
         return -1;
     }
-    /* The plate is blitted every frame and never read as a source of alpha,
-     * so an opaque format is both correct and faster. */
-    SDL_Surface *opaque = SDL_ConvertSurfaceFormat(h->plate,
-                                                   SDL_PIXELFORMAT_RGB24, 0);
-    if (opaque) {
-        SDL_FreeSurface(h->plate);
-        h->plate = opaque;
+    /* Converted to the window's own format, not to something chosen here.
+     * A plate in a different format means SDL converts 1920x1080 pixels on
+     * every single frame; in the window's format the blit is a row-by-row
+     * copy. This one line is worth about half the frame rate. */
+    if (screen && screen->format) {
+        SDL_Surface *matched = SDL_ConvertSurface(h->plate, screen->format, 0);
+        if (matched) {
+            SDL_FreeSurface(h->plate);
+            h->plate = matched;
+        }
     }
 
     for (int i = 0; i < PCC_HOME_ITEMS; i++) {
@@ -183,6 +180,7 @@ void pcc_home_fini(PccHome *h)
     if (h->tx_extra) SDL_FreeSurface(h->tx_extra);
     if (h->tx_credit) SDL_FreeSurface(h->tx_credit);
     if (h->tx_engine) SDL_FreeSurface(h->tx_engine);
+    if (h->tx_fps) SDL_FreeSurface(h->tx_fps);
     memset(h, 0, sizeof *h);
 }
 
@@ -276,6 +274,27 @@ void pcc_home_draw(PccHome *h, SDL_Surface *s, PccHomeItem items[], int sel,
     if (h->tx_engine) {
         pcc_ui_blit(s, h->tx_engine, PCC_SCR_W - 96 - h->tx_engine->w,
                     PCC_SCR_H - 92);
+    }
+
+    /* The frame rate, counted here rather than guessed at. */
+    h->fps_frames++;
+    Uint32 now = SDL_GetTicks();
+    if (h->fps_since == 0) {
+        h->fps_since = now;
+    } else if (now - h->fps_since >= 1000) {
+        int fps = (int)((h->fps_frames * 1000u) / (now - h->fps_since));
+        char line[32];
+        snprintf(line, sizeof line, "%d fps", fps);
+        if (h->tx_fps) {
+            SDL_FreeSurface(h->tx_fps);
+        }
+        h->tx_fps = small_font ? pcc_ui_render(small_font, line) : NULL;
+        h->fps_since = now;
+        h->fps_frames = 0;
+    }
+    if (h->tx_fps) {
+        pcc_ui_blit(s, h->tx_fps, PCC_SCR_W - 96 - h->tx_fps->w,
+                    PCC_SCR_H - 128);
     }
     fill(s, 96, PCC_SCR_H - 112, PCC_SCR_W - 192, 2, rgb(s, C_BRASS_LO));
 }

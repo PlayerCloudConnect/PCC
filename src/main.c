@@ -44,7 +44,7 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.10.0"
+#define PCC_VERSION "1.10.1"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -803,7 +803,7 @@ int main(void)
     /* The home screen's room and rail. A missing asset is not fatal: `ok`
      * stays 0 and the plain menu is drawn instead. */
     static PccHome home;
-    int have_home = (pcc_home_init(&home) == 0);
+    int have_home = (pcc_home_init(&home, s) == 0);
 
     /* What each rail item is. The state line is filled in each frame from
      * what PCC actually knows, which is the whole point of the layout. */
@@ -1369,6 +1369,8 @@ int main(void)
             }
         }
 
+        Uint32 frame_start = SDL_GetTicks();
+
         /* The sticks. Both move the rail on the home screen; elsewhere the
          * left one stands in for the d-pad so lists are navigable either
          * way. Polled rather than evented, because a held stick is silent. */
@@ -1391,7 +1393,12 @@ int main(void)
         if (!s) {
             break;
         }
-        pcc_ui_header(s, titleTx);
+        /* The home screen paints the whole frame itself, so the generic
+         * header - which begins with a full-screen fill - would be 1920x1080
+         * pixels thrown away before the plate covers them. */
+        if (!(view == VIEW_MENU && have_home)) {
+            pcc_ui_header(s, titleTx);
+        }
 
         if (view == VIEW_MENU && have_home) {
             /* Live state, refreshed each frame. Cheap: these are snprintf
@@ -1888,7 +1895,14 @@ int main(void)
         }
 
         SDL_UpdateWindowSurface(win);
-        SDL_Delay(16);
+
+        /* Pace to the frame, do not add to it. SDL_Delay(16) meant sixteen
+         * milliseconds ON TOP of however long the frame took, so seventeen
+         * milliseconds of work gave exactly thirty frames a second. Sleep
+         * only what is left of the budget, and never zero - a busy loop
+         * would starve the worker threads. */
+        Uint32 spent = SDL_GetTicks() - frame_start;
+        SDL_Delay(spent >= 15 ? 1 : 16 - spent);
     }
 
     if (settings_dirty) {

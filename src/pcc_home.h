@@ -50,13 +50,24 @@ typedef struct PccHome {
     SDL_Surface *tx_credit, *tx_engine;
     char engine_cached[96];
 
+    /* A measured frame rate, so tuning this screen is not done by feel.
+     * Counted over a second and re-rendered once a second, which costs
+     * nothing and is accurate enough to tell 30 from 60. */
+    SDL_Surface *tx_fps;
+    Uint32 fps_since;
+    int fps_frames;
+
     int ok;   /* the plate loaded; without it the caller draws the old menu */
 } PccHome;
 
 /* Loads the room and the icons and builds the plate. Returns 0 on success;
  * on failure the struct is safe to pass around and `ok` is 0, so a missing
  * asset degrades to the plain menu rather than a blank screen. */
-int  pcc_home_init(PccHome *h);
+/* `screen` is only read for its pixel format: the plate is converted to
+ * match it so the per-frame blit is a straight copy. Getting this wrong
+ * costs a 2-million-pixel format conversion every frame, which is most of
+ * the difference between 30 and 60. */
+int  pcc_home_init(PccHome *h, SDL_Surface *screen);
 void pcc_home_fini(PccHome *h);
 
 /* Draws the whole screen. `extra` is an optional line along the bottom of the
