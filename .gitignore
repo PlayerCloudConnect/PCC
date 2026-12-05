@@ -26,3 +26,6 @@ config.local.*
 *.swp
 .DS_Store
 Thumbs.db
+
+# build artefacts from the probe tools
+tools/*/*.elf

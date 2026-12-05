@@ -83,7 +83,11 @@ controller feedback. Current version: **1.1.2**.
 **Next, in order of payoff**
 
 1. **Hardware decode (VideoDec2).** The software path is the ceiling on
-   1080p60 HEVC; everything else is secondary to this.
+   1080p60 HEVC; everything else is secondary to this. Measured on the console
+   and written up in [docs/hardware-decode.md](docs/hardware-decode.md): the
+   decoder *is* callable from homebrew and the ABI is confirmed, but creating
+   one needs a GPU compute queue, and that is where it currently stops. The
+   probe that establishes this is `tools/vdecprobe`.
 2. **Audio/video sync.** Frames are presented as they decode; there is no
    presentation clock yet.
 3. **Cloud backends.** PS Plus cloud, then Steam and Xbox Cloud, each behind
