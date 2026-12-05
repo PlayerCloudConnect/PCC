@@ -33,12 +33,24 @@ clone_or_update() {
     fi
 }
 
-# Upstream ihslib. Note for later: Steam has changed its pairing handshake, and
-# forks (cnapolit/ihslib, and tijavo/ihslib off that) carry a newer PIN-masked
-# key exchange. Upstream is the canonical core and is what we build first;
-# whether its authorization still satisfies current Steam is a runtime
-# question, and that is where to look if pairing is refused.
+# ihslib. We build the cnapolit fork's `satelight` branch, not upstream,
+# because upstream does not work against current Steam - measured, not
+# assumed. With upstream, discovery broadcasts left the console and Steam
+# never answered, while a passive listener proved that unicast AND broadcast
+# packets from the PC do reach the console on the discovery port. So the path
+# was open and the request was being declined.
+#
+# The fork carries exactly the commits that matter for that: "Pair with
+# current Steam through its key exchange", and "unicast discovery" for hosts
+# that broadcasts do not reach (plus a game id on stream requests, which is
+# how a specific game gets launched). Upstream is kept as a remote for
+# comparison.
 clone_or_update https://github.com/mariotaku/ihslib.git ihslib
+if ! git -C "$ROOT/ihslib" remote | grep -qx fork; then
+    git -C "$ROOT/ihslib" remote add fork https://github.com/cnapolit/ihslib.git
+fi
+git -C "$ROOT/ihslib" fetch fork
+git -C "$ROOT/ihslib" checkout -B satelight fork/satelight
 clone_or_update https://github.com/protobuf-c/protobuf-c.git protobuf-c
 
 # mbedTLS. ihslib can be configured against either mbedTLS or OpenSSL, but its

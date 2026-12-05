@@ -10,8 +10,10 @@ fit: PCC already has somewhere to put encoded frames.
 
 ## Status
 
-**The library cross-compiles for the PS5 and runs on the console. No Steam host
-has answered it yet, so nothing beyond discovery has been exercised.**
+**The library cross-compiles for the PS5 and runs on the console. Upstream's
+discovery is ignored by current Steam; the build has been moved to the
+`cnapolit/ihslib` `satelight` fork, whose unicast discovery and new pairing
+have not yet been tried on the console.**
 
 | | |
 |---|---|
@@ -21,7 +23,7 @@ has answered it yet, so nothing beyond discovery has been exercised.**
 | `libihslib-hid-sdl.a` | builds — the gamepad path |
 | `tools/steamprobe` | links (2.3 MB) and runs on the console |
 | On-console behaviour | client starts, threads run, UDP socket opens, broadcasts send |
-| Discovery reply | none yet — needs a PC with Steam running and Remote Play enabled |
+| Discovery reply | none from upstream, with Steam running and reachable — see below |
 
 ## Building it
 
@@ -66,19 +68,45 @@ Identity: `IHS_ClientConfig` wants a `deviceId`, a `secretKey` and a
 `deviceName`, and a paired host remembers them — so they need persisting the
 way `hosts.dat` persists Remote Play registrations.
 
-## The risk worth knowing about
+## Why upstream does not work, measured
 
-Steam changed how it pairs devices. The forks `cnapolit/ihslib` and
-`tijavo/ihslib` (the latter off the former) carry a newer PIN-masked key
-exchange, and the fork lineage suggests upstream's authorization may now be
-refused. Upstream is what builds here and is the canonical core, so it is what
-was built first — but **if pairing is refused, that is the first place to
-look**, not a bug in PCC.
+With Steam running on the LAN and `tools/steamprobe` broadcasting from the
+console, nothing ever answered. That has two very different causes, so they
+were separated rather than guessed at:
+
+1. **Steam's side was fine.** `steam.exe` was listening on UDP 27036 on
+   192.168.1.50 — the same subnet as the console.
+2. **The network path is open in both directions.** `tools/steamlisten` binds
+   UDP 27036 on the console and uses plain sockets, no ihslib, so a negative
+   result could not be blamed on the library. Packets sent from the PC arrived:
+   unicast, the subnet broadcast (192.168.1.255) *and* 255.255.255.255. So the
+   console can receive exactly the kind of packet a discovery reply would be.
+
+Steam therefore receives the discovery request and declines to answer it, which
+makes this a protocol-age problem rather than a network or PS5 one.
+
+That matches what the `cnapolit/ihslib` `satelight` branch contains:
+
+| commit | |
+|---|---|
+| Pair with current Steam through its key exchange | the new pairing |
+| Stamp pairing tickets, add a game id to stream requests, **unicast discovery** | `IHS_ClientDiscoverAddress()`, "for hosts that broadcasts do not reach" |
+| Reassemble data channels the way Steam's receive window does | |
+| Open the socket before the worker starts, close it after it is joined | |
+| hid: never drop a report | |
+
+`scripts/setup-steam.sh` now checks that branch out, keeping upstream as a
+remote for comparison. `tools/steamprobe` tries the broadcast first and then
+asks one address directly, which is the combination still to be run on the
+console.
 
 ## Next
 
-1. Get a discovery reply: Steam running on a PC on the same network, with
-   Settings → Remote Play → Enable Remote Play. Re-run `tools/steamprobe`.
-2. Then authorization (the PIN), which is where the pairing question is
-   answered either way.
-3. Then `src/pcc_steam.c` and a Steam screen, wiring the table above.
+1. Run `tools/steamprobe` built against the fork. Broadcast first, then the
+   unicast request to the PC. If a host is reported, the protocol question is
+   settled.
+2. Then authorization (the PIN) — the fork's key exchange is the thing being
+   tested at that point.
+3. Then `src/pcc_steam.c` and a Steam screen, wiring the table above. The
+   fork's `gameId` on a streaming request is how a specific game gets
+   launched rather than streaming the host as it is.

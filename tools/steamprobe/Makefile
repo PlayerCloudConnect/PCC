@@ -40,13 +40,20 @@ LDLIBS := -Wl,--start-group \
           -lSceVideoOut -lSceKeyboard -lSceImeDialog \
           -Wl,--end-group
 
-all: $(ELF)
+LISTEN_ELF := steamlisten.elf
+
+all: $(ELF) $(LISTEN_ELF)
 
 $(ELF): main.c
 	$(CC) $(CFLAGS) -o $@ $^ -L$(SDK_HB)/lib $(LDLIBS)
 
+# The passive listener needs none of ihslib: it is plain sockets, so that a
+# negative result cannot be blamed on the library.
+$(LISTEN_ELF): listen.c
+	$(CC) -Wall -Werror -g -o $@ $^
+
 clean:
-	rm -f $(ELF)
+	rm -f $(ELF) $(LISTEN_ELF)
 
 run: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $(ELF)

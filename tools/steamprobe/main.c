@@ -28,6 +28,12 @@
 #define PROBE_DEVICE_ID 0x5043435052424531ULL   /* "PCCPRBE1" */
 static const uint8_t PROBE_SECRET[32] = { 0 };
 
+/* The PC running Steam, for the unicast attempt. Broadcast discovery is tried
+ * first and needs no address; this is only for the case where Steam ignores
+ * broadcasts, which is what was observed here. Change it for another network -
+ * or delete it, and the probe simply reports the broadcast result. */
+#define PROBE_UNICAST_HOST "192.168.1.50"
+
 static int found;
 
 static void log_fn(IHS_LogLevel level, const char *tag, const char *message)
@@ -92,13 +98,30 @@ int main(void)
         return 1;
     }
 
-    printf("[steamprobe] broadcasting for 15 seconds...\n");
-    for (int i = 0; i < 15; i++) {
+    printf("[steamprobe] broadcasting for 8 seconds...\n");
+    for (int i = 0; i < 8 && !found; i++) {
         sleep(1);
-        if (found) {
-            /* Keep listening a little longer: more than one PC may answer. */
-            if (i > 10) {
-                break;
+    }
+
+    /* Current Steam appears to ignore the broadcast: a passive listener on the
+     * discovery port proved that packets from the PC - unicast AND broadcast -
+     * do reach this console, so the path is open and the request is being
+     * declined. This fork can ask one address directly. */
+    if (!found) {
+        IHS_SocketAddress addr;
+        memset(&addr, 0, sizeof addr);
+        if (!IHS_IPAddressFromString(&addr.ip, PROBE_UNICAST_HOST)) {
+            printf("[steamprobe] could not parse %s\n", PROBE_UNICAST_HOST);
+        } else {
+            addr.port = 0;      /* 0 means the default discovery port */
+            printf("[steamprobe] broadcast unanswered - asking %s directly\n",
+                   PROBE_UNICAST_HOST);
+            if (!IHS_ClientDiscoverAddress(client, &addr)) {
+                printf("[steamprobe] DiscoverAddress failed: %s\n",
+                       IHS_ClientError(client));
+            }
+            for (int i = 0; i < 10 && !found; i++) {
+                sleep(1);
             }
         }
     }
