@@ -283,3 +283,13 @@ console against a real PC.
   Sony Interactive Entertainment.
 - Streams content the user is entitled to, from hardware the user owns. Performs
   no DRM circumvention and creates no redistributable copy of any game.
+
+## Licence
+
+AGPL-3.0-only. Not a preference: PCC links libchiaki from chiaki-ng, which is
+AGPL-3.0-only, so a distributed work linking it has to be the same. Anyone
+given a PCC binary is entitled to the source it was built from, which is this
+repository.
+
+Every library PCC is built from, its licence, and what it does here:
+[THIRD-PARTY.md](THIRD-PARTY.md).
