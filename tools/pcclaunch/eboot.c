@@ -38,8 +38,16 @@
 #define SYS_connect     98
 #define SYS_nanosleep  240
 
+#define SYS_open         5
+#define SYS_mkdir      136
+
 #define AF_INET          2
 #define SOCK_STREAM      1
+
+/* FreeBSD open(2) flags. */
+#define O_WRONLY    0x0001
+#define O_CREAT     0x0200
+#define O_TRUNC     0x0400
 
 /* websrv.  Loopback, so nothing here touches the network. */
 #define WEBSRV_PORT   8080
@@ -80,12 +88,81 @@ __syscall(long n, ...)
     return iserror ? -ret : ret;
 }
 
-/* The kernel log is the only output this has. Watch it with the SDK's
- * klog reader while testing; there is no screen and no stdout. */
+/* The kernel log, which is where this would normally talk. Kept, but it is
+ * write-only in practice: this console runs no klogsrv, so nothing can read
+ * it back. Hence the trace file below. */
 static int
 klog(const char *s)
 {
     return (int)__syscall(0x259, 7, s, 0);
+}
+
+/* Everything the run has to say, accumulated and written out at the end.
+ * A launched tile has no stdout, no terminal and no klog reader, so without
+ * this a failure is just a number on the television. */
+static const char nl[2] = { 10, 0 };
+
+static char g_trace[1024];
+static unsigned long g_used;
+
+static void
+trace(const char *s)
+{
+    while (*s && g_used < sizeof g_trace - 1) {
+        g_trace[g_used++] = *s++;
+    }
+    g_trace[g_used] = 0;
+    klog(s);
+}
+
+static void
+trace_num(long v)
+{
+    char buf[24];
+    int i = (int)sizeof buf - 1;
+    int neg = 0;
+
+    buf[i] = 0;
+    if (v < 0) {
+        neg = 1;
+        v = -v;
+    }
+    if (v == 0) {
+        buf[--i] = '0';
+    }
+    while (v > 0 && i > 1) {
+        buf[--i] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    if (neg) {
+        buf[--i] = '-';
+    }
+    trace(buf + i);
+}
+
+/* Written wherever it can be. The app sandbox may reach none of these, in
+ * which case the absence of the file is itself the finding. */
+static void
+flush_trace(void)
+{
+    static const char *paths[] = {
+        "/data/homebrew/PCC/launch.log",
+        "/data/pcc/launch.log",
+        "/user/app/" "PPSA99777" "/launch.log",
+        "/data/launch-pcc.log",
+        0
+    };
+    int i;
+
+    for (i = 0; paths[i]; i++) {
+        long fd = __syscall(SYS_open, (long)paths[i],
+                            O_WRONLY | O_CREAT | O_TRUNC, 0777);
+        if (fd >= 0) {
+            __syscall(SYS_write, fd, (long)g_trace, (long)g_used);
+            __syscall(SYS_close, fd);
+            return;
+        }
+    }
 }
 
 /* Append src to dst and return the new end. Nothing here is long enough to
@@ -154,16 +231,38 @@ ask_websrv(void)
 
     fd = __syscall(SYS_socket, AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        klog("[pcclaunch] socket failed\n");
+        trace("socket() = ");
+        trace_num(fd);
+        trace(nl);
         return -1;
     }
+    trace("socket ok");
+    trace(nl);
 
+    /* Retried: the app's networking may not be up the instant the
+     * process starts, and one refused connect is not proof websrv is
+     * down. */
     loopback_addr(sa, WEBSRV_PORT);
-    if (__syscall(SYS_connect, fd, (long)sa, 16) < 0) {
-        klog("[pcclaunch] connect to websrv refused - is it running?\n");
+    for (i = 0; i < 10; i++) {
+        n = __syscall(SYS_connect, fd, (long)sa, 16);
+        if (n >= 0) {
+            break;
+        }
+        if (i == 0) {
+            trace("connect() = ");
+            trace_num(n);
+            trace(nl);
+        }
+        nap_ms(250);
+    }
+    if (n < 0) {
+        trace("connect failed after 10 tries");
+        trace(nl);
         __syscall(SYS_close, fd);
         return -1;
     }
+    trace("connected to websrv");
+    trace(nl);
 
     p = req;
     p = scat(p, req + sizeof req, "GET /hbldr?path=");
@@ -173,7 +272,7 @@ ask_websrv(void)
 
     n = (long)(p - req);
     if (__syscall(SYS_write, fd, (long)req, n) != n) {
-        klog("[pcclaunch] short write\n");
+        trace("short write");
         __syscall(SYS_close, fd);
         return -1;
     }
@@ -185,35 +284,46 @@ ask_websrv(void)
     __syscall(SYS_close, fd);
 
     if (n <= 12) {
-        klog("[pcclaunch] no answer from websrv\n");
+        trace("no answer, read() = ");
+        trace_num(n);
+        trace(nl);
         return -1;
     }
 
     /* "HTTP/1.1 200 ..." - only the three status digits matter. */
     if (resp[9] == '2' && resp[10] == '0' && resp[11] == '0') {
-        klog("[pcclaunch] websrv accepted the launch\n");
+        trace("websrv accepted the launch");
+        trace(nl);
         return 0;
     }
 
-    klog("[pcclaunch] websrv refused the launch\n");
-    klog(resp);
+    trace("websrv refused:");
+    trace(nl);
+    trace(resp);
     return -1;
 }
 
 int
 main(void)
 {
-    int rc;
 
-    klog("[pcclaunch] asking websrv to start PCC\n");
-    rc = ask_websrv();
+
+    trace("pcclaunch start");
+    trace(nl);
+    ask_websrv();
 
     /* Give websrv a moment to hijack SceSysCore before this process goes
      * away. Exiting the instant the socket closes has the system tear down
      * the foreground app while the BigApp is still being set up. */
     nap_ms(1200);
 
-    return rc;
+    flush_trace();
+
+    /* ALWAYS zero. A non-zero exit from a home-screen app is reported
+     * to the user as an error dialog, which is worse than useless: what
+     * actually went wrong is in the trace file, and the number the
+     * system invents for it says nothing. */
+    return 0;
 }
 
 void

@@ -1,85 +1,69 @@
 #!/usr/bin/env python3
-"""Write the native app's sce_sys/param.json.
+"""Write a native app's sce_sys/param.json - user copy or system copy.
 
-This is NOT the same file as PCC's own sce_sys/param.json. That one describes
-the websrv payload and only websrv ever reads it. This one describes a native
-application to the PS5 itself, and the system is fussy about it: a tile whose
-param.json is missing fields it wants is a tile that will not launch.
+    mkparam.py <TITLEID> <out>            the /user/app copy
+    mkparam.py --system <TITLEID> <out>   the /system_ex/app copy
 
-So rather than invent the shape, it is copied field for field from an app on
-the console that demonstrably works - PPSA99350, Steam Remote Play, read back
-out of /user/app over websrv's filesystem view. The fields that are not
-obviously optional and that PCC's payload param.json lacked entirely:
+WHY THIS IS SO SHORT
+--------------------
+The first attempt at this modelled the file on PPSA99350 (Steam Remote Play),
+read off the console: twenty keys including gameIntent, contentBadgeType,
+applicationDrmType and a downloadDataSize. The tile launched and the system
+killed it before main() ran - no trace file was written anywhere, so the
+binary never executed at all.
 
-    applicationDrmType  "free"
-    attribute3          524352
-    conceptId           the digits of the title id
-    contentBadgeType    1
-    downloadDataSize    256
-    gameIntent          one permitted intent, launchActivity
-    ageLevel            default 0
-    sdkVersion          "0x0000000000000000"
-    versionFileUri      ""
+PPSA99350 is a full native app built with a native toolchain, 1.4 MB with its
+own sce_module/libc.prx. Its param.json describes that. A freestanding eboot
+with no modules is a different animal, and the SDK ships the param.json that
+belongs to it, in samples/install_app: three keys, nothing else. So that is
+what this writes. Every field not present here is one that was guessed, and
+guessing is what went wrong the first time.
 
-and requiredSystemSoftwareVersion, which in a native param.json is a hex word
-("0x0000000000000000"), not the dotted "05.500.000" the payload file carries.
+The two copies differ in exactly one value, applicationCategoryType:
 
-Version comes from PCC_VERSION in src/main.c, the one place it is written.
+    /user/app/<ID>/sce_sys/param.json           0
+    /system_ex/app/<ID>/sce_sys/param.json      33554432  (0x2000000)
+
+and the system copy has to be written AFTER sceAppInstUtilAppInstallTitleDir
+has run, which is the order the sample's own install target uses.
 """
 import io
 import json
 import os
-import re
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+CATEGORY_USER = 0
+CATEGORY_SYSTEM = 33554432
 
-
-def version():
-    src = io.open(os.path.join(ROOT, "src", "main.c"), encoding="utf-8").read()
-    m = re.search(r'#define PCC_VERSION "([0-9.]+)"', src)
-    if not m:
-        sys.exit("ERROR: could not find PCC_VERSION in src/main.c")
-    return m.group(1)
+TITLE_NAME = "PCC - Player Cloud Connect"
 
 
 def main(argv):
-    if len(argv) != 3:
+    args = list(argv[1:])
+    system = False
+    if args and args[0] == "--system":
+        system = True
+        args.pop(0)
+    if len(args) != 2:
         print(__doc__)
         return 2
-    title_id, out = argv[1], argv[2]
-
-    ver = version()
-    major, minor, patch = (int(x) for x in (ver.split(".") + ["0", "0"])[:3])
+    title_id, out = args
 
     p = {
-        "ageLevel": {"default": 0},
-        "applicationCategoryType": 0,
-        "applicationDrmType": "free",
-        "attribute": 0,
-        "attribute2": 0,
-        "attribute3": 524352,
-        "conceptId": title_id[4:],
-        "contentBadgeType": 1,
-        "contentId": "UP9000-%s_00-PLAYERCLOUDCONN0" % title_id,
-        "contentVersion": "%02d.%03d.%03d" % (major, minor, patch),
-        "downloadDataSize": 256,
-        "gameIntent": {"permittedIntents": [{"intentType": "launchActivity"}]},
+        "applicationCategoryType": CATEGORY_SYSTEM if system else CATEGORY_USER,
         "localizedParameters": {
             "defaultLanguage": "en-US",
-            "en-US": {"titleName": "PCC - Player Cloud Connect"},
+            "en-US": {"titleName": TITLE_NAME},
         },
-        "masterVersion": "%02d.%02d" % (major, minor),
-        "requiredSystemSoftwareVersion": "0x0000000000000000",
-        "sdkVersion": "0x0000000000000000",
         "titleId": title_id,
-        "versionFileUri": "",
     }
 
-    os.makedirs(os.path.dirname(out), exist_ok=True)
+    d = os.path.dirname(out)
+    if d:
+        os.makedirs(d, exist_ok=True)
     io.open(out, "w", encoding="utf-8", newline="\n").write(
-        json.dumps(p, indent=2, sort_keys=True) + "\n")
-    print("%s -> %s %s" % (out, title_id, p["contentVersion"]))
+        json.dumps(p, indent=4) + "\n")
+    print("%s -> %s category %d" % (out, title_id, p["applicationCategoryType"]))
     return 0
 
 

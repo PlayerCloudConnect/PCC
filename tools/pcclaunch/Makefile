@@ -30,7 +30,7 @@ AUTHINFO := 00 00 00 00 00 00 00 00 00 00 00 00 00 1C 00 40 00 FF 00 00 00 00   
 
 .INTERMEDIATE: eboot.elf eboot.o
 
-all: $(OUT)/eboot.bin $(OUT)/sce_sys/param.json $(OUT)/sce_sys/icon0.png
+all: $(OUT)/eboot.bin $(OUT)/sce_sys/icon0.png
 
 eboot.o: eboot.c
 	$(CC) -c $(CFLAGS) -o $@ $<
@@ -42,10 +42,6 @@ $(OUT)/eboot.bin: eboot.elf
 	mkdir -p $(OUT)
 	$(ELF2SELF) --ptype fake --paid $(AUTHID) 		    --auth-info "$(AUTHINFO)" 		    --app-version $(PS4_SDK_VERSION) 		    --fw-version $(PS4_SDK_VERSION) $< $@
 
-# Generated, not committed as a literal, so the version cannot drift from
-# PCC_VERSION the way the Makefile's own VERSION once did.
-$(OUT)/sce_sys/param.json: mkparam.py ../../src/main.c
-	python3 mkparam.py $(TITLEID) $@
 
 $(OUT)/sce_sys/icon0.png: ../../assets/icon0.png
 	mkdir -p $(OUT)/sce_sys
