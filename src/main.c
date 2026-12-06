@@ -45,6 +45,15 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
+/* Not in any SDK header, but exported by libSceSystemService.so.
+ *
+ * A launched app shows the system splash screen until it says it is ready,
+ * and an app that never says so is killed. A PAYLOAD never needs this -
+ * websrv hijacks SceSysCore.elf, a process the system already considers
+ * running - which is why PCC has gone this long without it and why the
+ * native build failed where the payload works. */
+int sceSystemServiceHideSplashScreen(void);
+
 #define PCC_VERSION "1.15.0"
 
 /* System notification (hand-declared; not in SDL). */
@@ -753,6 +762,11 @@ int main(void)
     /* The intro, before anything else is loaded: it covers the second or
       * two that the artwork, the fonts and the credential store take, and
       * any button skips it. */
+    /* We have a window, so the splash has something to give way to.
+     * Harmless as a payload: there is no splash up, and the call just
+     * returns. */
+    sceSystemServiceHideSplashScreen();
+
     pcc_intro_play(win);
 
     SDL_Surface *s = SDL_GetWindowSurface(win);
