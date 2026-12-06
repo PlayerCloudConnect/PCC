@@ -15,7 +15,12 @@ endif
 ELF := pccinstall.elf
 
 CFLAGS := -Wall -Werror -g -DTITLE_ID=\"$(TITLEID)\"
-LDADD  := -lSceAppInstUtil -lSceSystemService -lSceUserService
+# Exactly the sample's list, in the sample's order. SceIpmi was left out
+# of the first version and the payload then died before main() - no
+# output at all through elfldr, which does relay stdout (pccput proves
+# it). SceAppInstUtil talks to the installer service over IPMI, so
+# without it the dynamic link fails at load and nothing runs.
+LDADD  := -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemService
 
 all: $(ELF)
 
