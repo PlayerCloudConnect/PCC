@@ -8,7 +8,13 @@
 
 #include "pcc_caps.h"
 
-#define PCC_DIR "/data/homebrew/PCC"
+/* The app folder. Overridden by the build from TITLEID in the Makefile,
+ * so it cannot drift from the folder the app is actually installed in -
+ * which it did the moment the folder was renamed from PCC to its title
+ * ID, leaving the font, CA bundle, room art and intro unreachable. */
+#ifndef PCC_DIR
+#define PCC_DIR "/data/homebrew/PPSA99777"
+#endif
 
 typedef struct pcc_settings {
     int res;          /* 360 | 540 | 720 | 1080  (vertical lines) */

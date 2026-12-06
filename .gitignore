@@ -30,6 +30,10 @@ Thumbs.db
 # build artefacts from the probe tools
 tools/*/*.elf
 # the fake-signed native tile, rebuilt by tools/pcclaunch/Makefile
+# Sony's libc.prx, which a native app has to ship in sce_module/. Taken off
+# the console (any installed native app has one). NOT committed: it is not
+# ours to redistribute, and scripts/make-native.py tells you where to get it.
+assets/sce_module/
 tools/pcclaunch/PPSA*/
 cloudcache/
 npsso.txt

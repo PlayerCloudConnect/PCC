@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Build PCC as a native PS5 app: dist/<TITLEID>/ with eboot.bin.
+
+    python3 scripts/make-native.py            # needs pcc.elf built already
+
+WHY
+---
+PCC runs today as an ELF payload, launched by websrv, which hijacks
+SceSysCore.elf to borrow its display memory. That works, but it is not an
+app: it has no home-screen tile, and the Prospero catalogue says in two
+places that ELF payloads are out of scope, so it cannot be listed. Both of
+those are the same gap, and this is the attempt to close it.
+
+WHAT A NATIVE APP TURNED OUT TO BE
+----------------------------------
+Less than feared. The SDK has one toolchain and one sysroot: the same
+prospero-clang and the same 183 static libraries build both a payload and
+samples/install_app's eboot. So nothing is rebuilt here - this takes the
+pcc.elf that already works and changes two things about it.
+
+1. The ELF type. make_fself.py accepts ET_EXEC, ET_SCE_EXEC,
+   ET_SCE_EXEC_ASLR and ET_SCE_DYNAMIC. pcc.elf is a plain ET_DYN, a PIE,
+   because that is what the payload loader wants. Sony's name for a PIE
+   executable is ET_SCE_EXEC_ASLR, so the fix is those two bytes at offset
+   16 and not a relink. Deliberately NOT done with -no-pie: that would
+   produce a binary the payload path could no longer load, and the websrv
+   route has to keep working while this is unproven.
+
+2. sce_module/libc.prx. Every native app on the console ships one next to
+   eboot.bin - PPSA99350, PPSA99002, PPSA99930 all do. It is Sony's, not
+   ours, so it is not committed here: take it off the console from any
+   installed native app, e.g.
+
+     curl http://<console>:8080/fs/data/homebrew/PPSA99350/sce_module/libc.prx \\
+          -o assets/sce_module/libc.prx
+
+The param.json is the full native shape, read off PPSA99350 rather than
+invented - including applicationDrmType "free", without which the tile shows
+a padlock because the system looks for a licence and finds none.
+"""
+import io
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TITLE_ID = "PPSA99777"
+TITLE_NAME = "PCC - Player Cloud Connect"
+
+# From $PS5_PAYLOAD_SDK/samples/install_app/Makefile. Not ours to invent:
+# these are what the loader accepts.
+AUTHID = "0x3800000000000022"
+SDK_VERSION = "0x07590001"
+AUTH_INFO = (
+    "00 00 00 00 00 00 00 00 00 00 00 00 00 1C 00 40 00 FF 00 00 00 00 "
+    "00 80 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 80 "
+    "00 40 00 40 00 00 00 00 00 00 00 80 00 00 00 00 00 00 00 08 00 40 "
+    "FF FF 00 00 00 F0 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 "
+    "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 "
+    "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 "
+    "00 00 00 00")
+
+ET_SCE_EXEC_ASLR = 0xFE10
+
+# Everything PCC reads at runtime, relative to its own folder.
+DATA = ["font.ttf", "ca-bundle.crt", "home-bg.jpg", "games-bg.jpg"]
+DATA_DIRS = ["icons", "intro"]
+
+
+def version():
+    src = io.open(os.path.join(ROOT, "src", "main.c"), encoding="utf-8").read()
+    m = re.search(r'#define PCC_VERSION "([0-9.]+)"', src)
+    if not m:
+        sys.exit("ERROR: could not find PCC_VERSION in src/main.c")
+    return m.group(1)
+
+
+def param_json(ver):
+    major, minor, patch = (int(x) for x in (ver.split(".") + ["0", "0"])[:3])
+    return {
+        "ageLevel": {"default": 0},
+        "applicationCategoryType": 0,
+        # Without this the tile shows a padlock.
+        "applicationDrmType": "free",
+        "attribute": 0,
+        "attribute2": 0,
+        "attribute3": 524352,
+        "conceptId": TITLE_ID[4:],
+        "contentBadgeType": 1,
+        "contentId": "UP9000-%s_00-PLAYERCLOUDCONN0" % TITLE_ID,
+        "contentVersion": "%02d.%03d.%03d" % (major, minor, patch),
+        "downloadDataSize": 256,
+        "gameIntent": {"permittedIntents": [{"intentType": "launchActivity"}]},
+        "localizedParameters": {
+            "defaultLanguage": "en-US",
+            "en-US": {"titleName": TITLE_NAME},
+        },
+        "masterVersion": "%02d.%02d" % (major, minor),
+        "requiredSystemSoftwareVersion": "0x0000000000000000",
+        "sdkVersion": "0x0000000000000000",
+        "titleId": TITLE_ID,
+        "versionFileUri": "",
+    }
+
+
+def retype_elf(src, dst):
+    """Copy the ELF and mark it ET_SCE_EXEC_ASLR, Sony's name for a PIE."""
+    shutil.copyfile(src, dst)
+    with io.open(dst, "r+b") as f:
+        f.seek(16)
+        old, = struct.unpack("<H", f.read(2))
+        f.seek(16)
+        f.write(struct.pack("<H", ET_SCE_EXEC_ASLR))
+    return old
+
+
+def main():
+    ver = version()
+    out = os.path.join(ROOT, "dist", TITLE_ID)
+
+    elf = os.path.join(ROOT, "pcc.elf")
+    if not os.path.isfile(elf):
+        sys.exit("ERROR: pcc.elf missing - run `make` first")
+
+    libc = os.path.join(ROOT, "assets", "sce_module", "libc.prx")
+    if not os.path.isfile(libc):
+        sys.exit("ERROR: %s missing.\n"
+                 "Take it off the console from any installed native app:\n"
+                 "  curl http://<console>:8080/fs/data/homebrew/PPSA99350"
+                 "/sce_module/libc.prx -o %s" % (libc, libc))
+
+    if os.path.isdir(out):
+        shutil.rmtree(out)
+    os.makedirs(os.path.join(out, "sce_sys"))
+    os.makedirs(os.path.join(out, "sce_module"))
+
+    staged = os.path.join(ROOT, "dist", "pcc-sce.elf")
+    old = retype_elf(elf, staged)
+    print("e_type 0x%04x -> 0x%04x (ET_SCE_EXEC_ASLR)" % (old, ET_SCE_EXEC_ASLR))
+
+    signer = os.path.join(ROOT, "tools", "pcclaunch", "make_fself.py")
+    eboot = os.path.join(out, "eboot.bin")
+    subprocess.run([sys.executable, signer,
+                    "--ptype", "fake", "--paid", AUTHID,
+                    "--auth-info", AUTH_INFO,
+                    "--app-version", SDK_VERSION,
+                    "--fw-version", SDK_VERSION,
+                    staged, eboot], check=True)
+    os.remove(staged)
+
+    shutil.copyfile(libc, os.path.join(out, "sce_module", "libc.prx"))
+    shutil.copyfile(os.path.join(ROOT, "assets", "icon0.png"),
+                    os.path.join(out, "sce_sys", "icon0.png"))
+    io.open(os.path.join(out, "sce_sys", "param.json"), "w",
+            encoding="utf-8", newline="\n").write(
+        json.dumps(param_json(ver), indent=2, sort_keys=True) + "\n")
+
+    for name in DATA:
+        src = os.path.join(ROOT, "assets", name)
+        if os.path.isfile(src):
+            shutil.copyfile(src, os.path.join(out, name))
+    for name in DATA_DIRS:
+        src = os.path.join(ROOT, "assets", name)
+        if os.path.isdir(src):
+            shutil.copytree(src, os.path.join(out, name))
+
+    total = sum(os.path.getsize(os.path.join(d, f))
+                for d, _s, fs in os.walk(out) for f in fs)
+    print("%s/  %.1f MiB, version %s" % (out, total / 1048576.0, ver))
+    print("push it with:  python3 scripts/deploy.py <console> dist/%s"
+          % TITLE_ID)
+
+
+if __name__ == "__main__":
+    main()
