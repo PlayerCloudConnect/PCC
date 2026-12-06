@@ -38,6 +38,13 @@
 #define PANEL_H   520
 #define BIG_ICON  120
 
+/* The opened panel. Bigger than the preview marquee, and sized to hold what
+ * the old full-screen views already drew. */
+#define OPEN_X 300
+#define OPEN_Y 120
+#define OPEN_W 1560
+#define OPEN_H 900
+
 static const char *ICON_FILE[PCC_HOME_ITEMS] = {
     "remote-play", "paired", "cloud", "steam", "xbox",
     "settings", "signin", "about", "exit"
@@ -195,6 +202,36 @@ static void dot_colour(SDL_Surface *s, PccHomeState st, Uint32 *out, int *show)
     }
 }
 
+/* The lit cell and its re-inked icon, which both the preview and the opened
+ * panel need. */
+static void draw_lit_cell(PccHome *h, SDL_Surface *s, int sel)
+{
+    int cy = RAIL_Y + sel * RAIL_CELL;
+    fill(s, RAIL_X - 26, cy, 108, RAIL_CELL - 10, rgb(s, C_BLUE));
+    fill(s, RAIL_X - 26, cy, 108, 3, rgb(s, C_BLUE_LIT));
+    fill(s, RAIL_X - 38, cy, 10, RAIL_CELL - 10, rgb(s, C_MAGENTA));
+    if (h->icon_lit[sel]) {
+        SDL_Rect d = { RAIL_X + 5, cy + (RAIL_CELL - 10 - RAIL_ICON) / 2, 0, 0 };
+        SDL_BlitSurface(h->icon_lit[sel], NULL, s, &d);
+    }
+}
+
+void pcc_home_chrome(PccHome *h, SDL_Surface *s, int sel)
+{
+    if (!h->ok || !s) {
+        return;
+    }
+    if (sel < 0 || sel >= PCC_HOME_ITEMS) {
+        sel = 0;
+    }
+    SDL_BlitSurface(h->plate, NULL, s, NULL);
+    draw_lit_cell(h, s, sel);
+
+    fill(s, OPEN_X, OPEN_Y, OPEN_W, OPEN_H, rgb(s, C_PANEL));
+    fill(s, OPEN_X, OPEN_Y, OPEN_W, 4, rgb(s, C_BEVEL));
+    fill(s, OPEN_X, OPEN_Y, 8, OPEN_H, rgb(s, C_BLUE));
+}
+
 void pcc_home_draw(PccHome *h, SDL_Surface *s, PccHomeItem items[], int sel,
                    TTF_Font *item_font, TTF_Font *body_font,
                    TTF_Font *small_font, const char *engine_status)
@@ -204,16 +241,8 @@ void pcc_home_draw(PccHome *h, SDL_Surface *s, PccHomeItem items[], int sel,
     }
     SDL_BlitSurface(h->plate, NULL, s, NULL);
 
-    /* The lit cell: a bright top edge, the magenta tab, and the icon re-inked
-     * dark - a cabinet whose marquee has just come on. */
-    int cy = RAIL_Y + sel * RAIL_CELL;
-    fill(s, RAIL_X - 26, cy, 108, RAIL_CELL - 10, rgb(s, C_BLUE));
-    fill(s, RAIL_X - 26, cy, 108, 3, rgb(s, C_BLUE_LIT));
-    fill(s, RAIL_X - 38, cy, 10, RAIL_CELL - 10, rgb(s, C_MAGENTA));
-    if (h->icon_lit[sel]) {
-        SDL_Rect d = { RAIL_X + 5, cy + (RAIL_CELL - 10 - RAIL_ICON) / 2, 0, 0 };
-        SDL_BlitSurface(h->icon_lit[sel], NULL, s, &d);
-    }
+    /* A cabinet whose marquee has just come on. */
+    draw_lit_cell(h, s, sel);
 
     /* The marquee. */
     fill(s, PANEL_X, PANEL_Y, PANEL_W, PANEL_H, rgb(s, C_PANEL));

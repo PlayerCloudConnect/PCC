@@ -44,7 +44,7 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.10.1"
+#define PCC_VERSION "1.11.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -1393,10 +1393,19 @@ int main(void)
         if (!s) {
             break;
         }
-        /* The home screen paints the whole frame itself, so the generic
-         * header - which begins with a full-screen fill - would be 1920x1080
-         * pixels thrown away before the plate covers them. */
-        if (!(view == VIEW_MENU && have_home)) {
+        /* Nothing navigates away from home any more. The room and the rail
+         * stay put and an opened item fills the panel in the middle, which
+         * is what the owner asked for - and every screen already laid out inside
+         * that rectangle, so none of them had to move.
+         *
+         * The generic header is only for the case where the art is missing:
+         * it opens with a full-screen fill, which under the plate would be
+         * 1920x1080 pixels written and immediately covered. */
+        if (view == VIEW_MENU && have_home) {
+            /* pcc_home_draw paints the whole frame below. */
+        } else if (have_home) {
+            pcc_home_chrome(&home, s, sel);
+        } else {
             pcc_ui_header(s, titleTx);
         }
 

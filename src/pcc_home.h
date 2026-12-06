@@ -72,6 +72,17 @@ void pcc_home_fini(PccHome *h);
 
 /* Draws the whole screen. `extra` is an optional line along the bottom of the
  * marquee, for whatever the selected item wants to add. */
+/* The room and the rail with `sel` lit, and a large empty panel for a
+ * screen's content to sit in. This is what an opened item draws on: the rail
+ * never leaves, so there is no sense of having navigated away, and pressing
+ * Circle lights the preview marquee again.
+ *
+ * It deliberately draws no content of its own. Every existing screen already
+ * lays out inside this rectangle - the lists span 510 to 1410 and the game
+ * grid 350 to 1570, against a panel of 300 to 1860 - so they needed no
+ * repositioning to move inside it. */
+void pcc_home_chrome(PccHome *h, SDL_Surface *screen, int sel);
+
 void pcc_home_draw(PccHome *h, SDL_Surface *screen, PccHomeItem items[],
                    int sel, TTF_Font *item_font, TTF_Font *body_font,
                    TTF_Font *small_font, const char *engine_status);
