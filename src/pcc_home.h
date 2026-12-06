@@ -22,6 +22,31 @@
 
 #define PCC_HOME_ITEMS 9
 
+/* The tile, and everything else laid out against it.
+ *
+ * One rectangle, in one place, for both the preview marquee and an opened
+ * screen: it does not resize when something opens, which is what makes the
+ * screen feel like one screen. It is composited into the static plate with
+ * alpha, so the room shows faintly through it at no per-frame cost - a
+ * 1200x790 alpha blend every frame would have cost most of the frame budget,
+ * and the room behind it never moves.
+ *
+ * PAD is the content inset. Callers draw inside the inner box and clip to it,
+ * so a line too long for the tile is cut at its edge instead of running out
+ * across the arcade. */
+#define PCC_TILE_X   360
+#define PCC_TILE_Y   150
+#define PCC_TILE_W  1200
+#define PCC_TILE_H   790
+#define PCC_TILE_PAD  40
+
+/* The control panel below the tile: legends live here, outside the content,
+ * so a long legend cannot push into what it describes. Two lines. */
+#define PCC_STRIP_Y  958
+#define PCC_STRIP_H   82
+#define PCC_STRIP_L1 (PCC_STRIP_Y + 8)
+#define PCC_STRIP_L2 (PCC_STRIP_Y + 44)
+
 /* Where a backend stands, which decides the dot beside its state line. */
 typedef enum PccHomeState {
     PCC_HOME_NONE = 0,   /* nothing to report; no dot */
@@ -81,7 +106,8 @@ void pcc_home_fini(PccHome *h);
  * lays out inside this rectangle - the lists span 510 to 1410 and the game
  * grid 350 to 1570, against a panel of 300 to 1860 - so they needed no
  * repositioning to move inside it. */
-void pcc_home_chrome(PccHome *h, SDL_Surface *screen, int sel);
+void pcc_home_chrome(PccHome *h, SDL_Surface *screen, int sel,
+                     TTF_Font *small_font);
 
 void pcc_home_draw(PccHome *h, SDL_Surface *screen, PccHomeItem items[],
                    int sel, TTF_Font *item_font, TTF_Font *body_font,

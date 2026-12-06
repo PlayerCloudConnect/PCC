@@ -26,24 +26,19 @@
 #define C_BEVEL    0x2b, 0x24, 0x40
 #define C_ROOM     0x07, 0x06, 0x0b
 
-/* Layout, at the console's 1920x1080. */
-#define HDR_H     92
+/* Layout, at the console's 1920x1080. The tile itself is in pcc_home.h,
+ * because every screen lays itself out inside it. */
 #define RAIL_X    96
 #define RAIL_Y    160
 #define RAIL_CELL 88
 #define RAIL_ICON 46
-#define PANEL_X   300
-#define PANEL_Y   250
-#define PANEL_W   1440
-#define PANEL_H   520
 #define BIG_ICON  120
 
-/* The opened panel. Bigger than the preview marquee, and sized to hold what
- * the old full-screen views already drew. */
-#define OPEN_X 300
-#define OPEN_Y 120
-#define OPEN_W 1560
-#define OPEN_H 900
+/* The preview block, centred in the tile as a group rather than pinned to its
+ * top: a tall tile with everything bunched at the top reads as unfinished. */
+#define PV_H    160
+#define PV_TOP  (PCC_TILE_Y + (PCC_TILE_H - PV_H) / 2)
+#define PV_TEXT (PCC_TILE_X + 250)
 
 static const char *ICON_FILE[PCC_HOME_ITEMS] = {
     "remote-play", "paired", "cloud", "steam", "xbox",
@@ -59,6 +54,23 @@ static void fill(SDL_Surface *s, int x, int y, int w, int h, Uint32 c)
 {
     SDL_Rect r = { x, y, w, h };
     SDL_FillRect(s, &r, c);
+}
+
+/* A translucent rectangle. Only ever used on the plate, which is built once,
+ * so the cost of the temporary surface does not matter. */
+static void glass(SDL_Surface *s, int x, int y, int w, int h,
+                  int r, int g, int b, int a)
+{
+    SDL_Rect d = { x, y, w, h };
+    SDL_Surface *t = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32,
+                                                    SDL_PIXELFORMAT_RGBA32);
+    if (!t) {
+        return;
+    }
+    SDL_FillRect(t, NULL, SDL_MapRGBA(t->format, (Uint8)r, (Uint8)g, (Uint8)b,
+                                      (Uint8)a));
+    SDL_BlitSurface(t, NULL, s, &d);
+    SDL_FreeSurface(t);
 }
 
 /* A copy of `src` with every pixel's colour replaced but its alpha kept, so
@@ -100,15 +112,25 @@ static void build_plate(PccHome *h)
 
     /* A strip behind the rail, so the icons stay legible wherever the room
      * happens to be bright behind them. */
-    SDL_Rect strip = { RAIL_X - 34, RAIL_Y - 18, 124,
-                       PCC_HOME_ITEMS * RAIL_CELL + 36 };
-    SDL_Surface *dim = SDL_CreateRGBSurfaceWithFormat(0, strip.w, strip.h, 32,
-                                                      SDL_PIXELFORMAT_RGBA32);
-    if (dim) {
-        SDL_FillRect(dim, NULL, SDL_MapRGBA(dim->format, 0x0a, 0x08, 0x10, 170));
-        SDL_BlitSurface(dim, NULL, p, &strip);
-        SDL_FreeSurface(dim);
-    }
+    glass(p, RAIL_X - 34, RAIL_Y - 18, 124,
+          PCC_HOME_ITEMS * RAIL_CELL + 36, 0x0a, 0x08, 0x10, 170);
+
+    /* Brass trim under the top band, where the credit line and the frame
+     * counter sit. */
+    fill(p, 96, 124, PCC_SCR_W - 192, 3, rgb(p, C_BRASS));
+    fill(p, 96, 127, PCC_SCR_W - 192, 2, rgb(p, C_BRASS_LO));
+
+    /* The tile. Translucent, so the room is faintly there behind the words -
+     * and because it is part of the plate it costs nothing per frame. */
+    glass(p, PCC_TILE_X, PCC_TILE_Y, PCC_TILE_W, PCC_TILE_H,
+          0x16, 0x13, 0x20, 198);
+    glass(p, PCC_TILE_X, PCC_TILE_Y, PCC_TILE_W, 4, 0x2b, 0x24, 0x40, 235);
+    glass(p, PCC_TILE_X, PCC_TILE_Y, 8, PCC_TILE_H, 0x1e, 0x88, 0xff, 235);
+
+    /* The control panel. */
+    glass(p, PCC_TILE_X, PCC_STRIP_Y, PCC_TILE_W, PCC_STRIP_H,
+          0x0d, 0x0b, 0x14, 190);
+    glass(p, PCC_TILE_X, PCC_STRIP_Y, PCC_TILE_W, 3, 0xd4, 0xa2, 0x4a, 220);
 
     /* The unlit icons. The lit one is drawn per frame over the top. */
     for (int i = 0; i < PCC_HOME_ITEMS; i++) {
@@ -216,7 +238,39 @@ static void draw_lit_cell(PccHome *h, SDL_Surface *s, int sel)
     }
 }
 
-void pcc_home_chrome(PccHome *h, SDL_Surface *s, int sel)
+/* The credit line and the measured frame rate, in the band above the tile.
+ * The counter is on the right because that is where it was asked for, and
+ * because the tile's own content starts below it either way. */
+static void top_band(PccHome *h, SDL_Surface *s, TTF_Font *small_font)
+{
+    if (small_font && !h->tx_credit) {
+        /* UTF-8 in the literal; TTF_RenderUTF8_Blended handles it and
+         * Liberation Sans has the glyph. */
+        h->tx_credit = pcc_ui_render(small_font, "CREDIT ∞  -  FREE PLAY");
+    }
+    pcc_ui_blit(s, h->tx_credit, 96, 56);
+
+    h->fps_frames++;
+    Uint32 now = SDL_GetTicks();
+    if (h->fps_since == 0) {
+        h->fps_since = now;
+    } else if (now - h->fps_since >= 1000) {
+        int fps = (int)((h->fps_frames * 1000u) / (now - h->fps_since));
+        char line[32];
+        snprintf(line, sizeof line, "%d fps", fps);
+        if (h->tx_fps) {
+            SDL_FreeSurface(h->tx_fps);
+        }
+        h->tx_fps = small_font ? pcc_ui_render(small_font, line) : NULL;
+        h->fps_since = now;
+        h->fps_frames = 0;
+    }
+    if (h->tx_fps) {
+        pcc_ui_blit(s, h->tx_fps, PCC_SCR_W - 96 - h->tx_fps->w, 56);
+    }
+}
+
+void pcc_home_chrome(PccHome *h, SDL_Surface *s, int sel, TTF_Font *small_font)
 {
     if (!h->ok || !s) {
         return;
@@ -226,10 +280,7 @@ void pcc_home_chrome(PccHome *h, SDL_Surface *s, int sel)
     }
     SDL_BlitSurface(h->plate, NULL, s, NULL);
     draw_lit_cell(h, s, sel);
-
-    fill(s, OPEN_X, OPEN_Y, OPEN_W, OPEN_H, rgb(s, C_PANEL));
-    fill(s, OPEN_X, OPEN_Y, OPEN_W, 4, rgb(s, C_BEVEL));
-    fill(s, OPEN_X, OPEN_Y, 8, OPEN_H, rgb(s, C_BLUE));
+    top_band(h, s, small_font);
 }
 
 void pcc_home_draw(PccHome *h, SDL_Surface *s, PccHomeItem items[], int sel,
@@ -239,18 +290,15 @@ void pcc_home_draw(PccHome *h, SDL_Surface *s, PccHomeItem items[], int sel,
     if (!h->ok || !s) {
         return;
     }
-    SDL_BlitSurface(h->plate, NULL, s, NULL);
-
-    /* A cabinet whose marquee has just come on. */
-    draw_lit_cell(h, s, sel);
-
-    /* The marquee. */
-    fill(s, PANEL_X, PANEL_Y, PANEL_W, PANEL_H, rgb(s, C_PANEL));
-    fill(s, PANEL_X, PANEL_Y, PANEL_W, 4, rgb(s, C_BEVEL));
-    fill(s, PANEL_X, PANEL_Y, 8, PANEL_H, rgb(s, C_BLUE));
+    if (sel < 0 || sel >= PCC_HOME_ITEMS) {
+        sel = 0;
+    }
+    /* The room, the lit cabinet, the credit line and the counter: the same
+     * frame an opened screen draws on. */
+    pcc_home_chrome(h, s, sel, small_font);
 
     if (h->icon_big[sel]) {
-        SDL_Rect d = { PANEL_X + 64, PANEL_Y + 60, 0, 0 };
+        SDL_Rect d = { PCC_TILE_X + 90, PV_TOP, 0, 0 };
         SDL_BlitSurface(h->icon_big[sel], NULL, s, &d);
     }
 
@@ -268,30 +316,20 @@ void pcc_home_draw(PccHome *h, SDL_Surface *s, PccHomeItem items[], int sel,
         h->sel_cached = sel;
     }
 
-    pcc_ui_blit(s, h->tx_label, PANEL_X + 230, PANEL_Y + 64);
-    pcc_ui_blit(s, h->tx_blurb, PANEL_X + 230, PANEL_Y + 132);
+    pcc_ui_blit(s, h->tx_label, PV_TEXT, PV_TOP + 5);
+    pcc_ui_blit(s, h->tx_blurb, PV_TEXT, PV_TOP + 69);
 
     if (h->tx_state) {
         Uint32 c;
         int show;
         dot_colour(s, items[sel].dot, &c, &show);
         if (show) {
-            fill(s, PANEL_X + 232, PANEL_Y + 198, 18, 18, c);
+            fill(s, PV_TEXT + 2, PV_TOP + 135, 18, 18, c);
         }
-        pcc_ui_blit(s, h->tx_state, PANEL_X + 264, PANEL_Y + 192);
+        pcc_ui_blit(s, h->tx_state, PV_TEXT + 34, PV_TOP + 129);
     }
 
-    fill(s, PANEL_X + 64, PANEL_Y + 300, PANEL_W - 128, 2, rgb(s, 0x3c, 0x34, 0x54));
-
-    /* Free play, because it is that kind of arcade. Rasterised once: the
-     * credit line never changes, and the engine line only when its text does.
-     * UTF-8 in the literal, which TTF_RenderUTF8_Blended handles and
-     * Liberation Sans has a glyph for. */
-    if (small_font && !h->tx_credit) {
-        h->tx_credit = pcc_ui_render(small_font, "CREDIT ∞  -  FREE PLAY");
-    }
-    pcc_ui_blit(s, h->tx_credit, 96, PCC_SCR_H - 92);
-
+    /* What the engine is doing, centred on the control panel's first line. */
     if (small_font && engine_status && engine_status[0]
         && strcmp(engine_status, h->engine_cached) != 0) {
         if (h->tx_engine) {
@@ -301,29 +339,20 @@ void pcc_home_draw(PccHome *h, SDL_Surface *s, PccHomeItem items[], int sel,
         snprintf(h->engine_cached, sizeof h->engine_cached, "%s", engine_status);
     }
     if (h->tx_engine) {
-        pcc_ui_blit(s, h->tx_engine, PCC_SCR_W - 96 - h->tx_engine->w,
-                    PCC_SCR_H - 92);
+        pcc_ui_blit(s, h->tx_engine,
+                    PCC_TILE_X + (PCC_TILE_W - h->tx_engine->w) / 2,
+                    PCC_STRIP_L1);
     }
 
-    /* The frame rate, counted here rather than guessed at. */
-    h->fps_frames++;
-    Uint32 now = SDL_GetTicks();
-    if (h->fps_since == 0) {
-        h->fps_since = now;
-    } else if (now - h->fps_since >= 1000) {
-        int fps = (int)((h->fps_frames * 1000u) / (now - h->fps_since));
-        char line[32];
-        snprintf(line, sizeof line, "%d fps", fps);
-        if (h->tx_fps) {
-            SDL_FreeSurface(h->tx_fps);
-        }
-        h->tx_fps = small_font ? pcc_ui_render(small_font, line) : NULL;
-        h->fps_since = now;
-        h->fps_frames = 0;
+    /* And what the pad does here, on the second. Rasterised once. */
+    if (small_font && !h->tx_extra) {
+        h->tx_extra = pcc_ui_render(small_font,
+            "D-pad or either stick: move    " PCC_B_CROSS ": open    "
+            PCC_B_CIRCLE ": leave PCC");
     }
-    if (h->tx_fps) {
-        pcc_ui_blit(s, h->tx_fps, PCC_SCR_W - 96 - h->tx_fps->w,
-                    PCC_SCR_H - 128);
+    if (h->tx_extra) {
+        pcc_ui_blit(s, h->tx_extra,
+                    PCC_TILE_X + (PCC_TILE_W - h->tx_extra->w) / 2,
+                    PCC_STRIP_L2);
     }
-    fill(s, 96, PCC_SCR_H - 112, PCC_SCR_W - 192, 2, rgb(s, C_BRASS_LO));
 }

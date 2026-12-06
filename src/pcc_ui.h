@@ -21,15 +21,43 @@
 #define PCC_CHARSET_TOKEN \
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
-/* Render one line of white text (caller frees); NULL-safe on `f`. */
+/* Button markers for legends. pcc_ui_render() replaces each one with the
+ * DualSense shape itself, drawn rather than taken from the font: Liberation
+ * Sans has no white up-pointing triangle, and a legend that mixed an outlined
+ * square with a filled triangle looked like a mistake. Drawing them also lets
+ * each keep its own colour, which is most of what makes a glyph readable at
+ * arm's length on a television.
+ *
+ *     snprintf(l, sizeof l, "%s: unpair   %s: back", PCC_B_SQUARE, PCC_B_CIRCLE);
+ */
+#define PCC_B_CROSS    "{X}"
+#define PCC_B_CIRCLE   "{O}"
+#define PCC_B_SQUARE   "{S}"
+#define PCC_B_TRIANGLE "{T}"
+
+/* Render one line of white text (caller frees); NULL-safe on `f`. A string
+ * containing a button marker is composited instead: text runs from the font,
+ * shapes drawn and supersampled, on one baseline. */
 SDL_Surface *pcc_ui_render(TTF_Font *f, const char *str);
 
 /* Blit `txt` at (x,y); no-op if `txt` is NULL. */
 void pcc_ui_blit(SDL_Surface *dst, SDL_Surface *txt, int x, int y);
 
 /* Fill the background and draw the blue/magenta brand header with `titleTx`
- * (may be NULL) centred in it. */
+ * (may be NULL) centred in it - unless a backdrop is installed, in which case
+ * that paints the frame instead and `titleTx` is ignored. */
 void pcc_ui_header(SDL_Surface *s, SDL_Surface *titleTx);
+
+/* Install what every screen draws on. Without this the blue/magenta header
+ * is used, which is the fallback for an install whose artwork is missing.
+ *
+ * It exists because the busy, entry and confirm screens fetch the window
+ * surface and paint it themselves: before this, choosing Remote Play threw
+ * away the arcade and showed a bare "Scanning for consoles..." page for a
+ * second or two before coming back. Now they draw the same room and the same
+ * rail, and only the middle of the screen changes. */
+typedef void (*PccUiBackdrop)(SDL_Surface *s);
+void pcc_ui_set_backdrop(PccUiBackdrop fn);
 
 /* Paint a single centred message frame (for "Scanning...", "Connecting..."). */
 void pcc_ui_busy(SDL_Window *win, SDL_Surface *titleTx, TTF_Font *f, const char *msg);

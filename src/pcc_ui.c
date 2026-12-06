@@ -1,6 +1,7 @@
 /* PCC shared on-screen UI — see pcc_ui.h. */
 #include "pcc_ui.h"
 
+#include <math.h>
 #include <string.h>
 
 /* DualSense button indices in the SDL ps5 joystick btn_map order. */
@@ -13,10 +14,197 @@
 #define B_DPLEFT   13
 #define B_DPRIGHT  14
 
+
+/* ---- button glyphs ---------------------------------------------------
+ *
+ * The four DualSense shapes, drawn from a coverage test rather than a font
+ * or a bitmap, so one routine serves every size and every edge comes out
+ * smooth. Each keeps its pad colour.
+ */
+enum { G_CROSS, G_CIRCLE, G_SQUARE, G_TRIANGLE };
+
+static const Uint8 G_COL[4][3] = {
+    { 0x7a, 0xb8, 0xff },   /* cross: blue */
+    { 0xff, 0x6b, 0x7d },   /* circle: red */
+    { 0xe8, 0x6a, 0xd8 },   /* square: pink */
+    { 0x5a, 0xdc, 0x78 },   /* triangle: green */
+};
+
+/* Triangle, in the same unit square: apex up, y down the screen. */
+static const double TRI_X[3] = {  0.00, -0.84, 0.84 };
+static const double TRI_Y[3] = { -0.82,  0.68, 0.68 };
+
+/* All three edge tests agree in sign exactly when the point is inside. The
+ * winding is not assumed, so the vertex order above can change without this
+ * quietly inverting. */
+static int in_tri(double u, double v, double k)
+{
+    double cy = (TRI_Y[0] + TRI_Y[1] + TRI_Y[2]) / 3.0;
+    int pos = 0, neg = 0;
+    for (int i = 0; i < 3; i++) {
+        int j = (i + 1) % 3;
+        double ax = TRI_X[i] * k, ay = cy + (TRI_Y[i] - cy) * k;
+        double bx = TRI_X[j] * k, by = cy + (TRI_Y[j] - cy) * k;
+        double sgn = (bx - ax) * (v - ay) - (by - ay) * (u - ax);
+        if (sgn > 0.0) {
+            pos++;
+        } else if (sgn < 0.0) {
+            neg++;
+        }
+    }
+    return !(pos && neg);
+}
+
+/* Is (u,v), in [-1,1] about the centre, on the shape's stroke? */
+static int glyph_hit(int kind, double u, double v, double hw)
+{
+    switch (kind) {
+    case G_CROSS: {
+        /* Two bars at forty-five degrees, which is the cross rather than a
+         * letter x: the font's multiplication sign is far too light. */
+        double a = (u + v) * 0.70710678, b = (u - v) * 0.70710678;
+        return (fabs(a) <= hw && fabs(b) <= 0.78)
+            || (fabs(b) <= hw && fabs(a) <= 0.78);
+    }
+    case G_CIRCLE: {
+        double r = sqrt(u * u + v * v);
+        return fabs(r - 0.76) <= hw;
+    }
+    case G_SQUARE: {
+        double m = fabs(u) > fabs(v) ? fabs(u) : fabs(v);
+        return m <= 0.72 && m >= 0.72 - hw * 2.0;
+    }
+    default:
+        return in_tri(u, v, 1.0) && !in_tri(u, v, 1.0 - hw * 2.4);
+    }
+}
+
+static SDL_Surface *glyph_surface(int kind, int size)
+{
+    if (size < 8) {
+        size = 8;
+    }
+    SDL_Surface *g = SDL_CreateRGBSurfaceWithFormat(0, size, size, 32,
+                                                    SDL_PIXELFORMAT_RGBA32);
+    if (!g || SDL_LockSurface(g) != 0) {
+        if (g) {
+            SDL_FreeSurface(g);
+        }
+        return NULL;
+    }
+    const double hw = 0.125;   /* half the stroke width, in unit coords */
+    const int S = 4;           /* samples per axis: sixteen per pixel */
+    for (int y = 0; y < size; y++) {
+        Uint32 *row = (Uint32 *)((Uint8 *)g->pixels + (size_t)y * g->pitch);
+        for (int x = 0; x < size; x++) {
+            int hits = 0;
+            for (int sy = 0; sy < S; sy++) {
+                for (int sx = 0; sx < S; sx++) {
+                    double u = ((x + (sx + 0.5) / S) / size) * 2.0 - 1.0;
+                    double v = ((y + (sy + 0.5) / S) / size) * 2.0 - 1.0;
+                    hits += glyph_hit(kind, u, v, hw);
+                }
+            }
+            row[x] = SDL_MapRGBA(g->format, G_COL[kind][0], G_COL[kind][1],
+                                 G_COL[kind][2], (Uint8)((hits * 255) / (S * S)));
+        }
+    }
+    SDL_UnlockSurface(g);
+    return g;
+}
+
+static int marker_kind(const char *p)
+{
+    if (p[0] != '{' || p[2] != '}') {
+        return -1;
+    }
+    switch (p[1]) {
+    case 'X': return G_CROSS;
+    case 'O': return G_CIRCLE;
+    case 'S': return G_SQUARE;
+    case 'T': return G_TRIANGLE;
+    default:  return -1;
+    }
+}
+
+#define MAX_PIECES 32
+
+/* Text runs and shapes laid side by side on one baseline. The pieces never
+ * overlap, so they are copied rather than blended: blending straight-alpha
+ * pieces onto a transparent surface would premultiply them once here and
+ * again when the result is blitted, and every edge would come out dark. */
+static SDL_Surface *render_legend(TTF_Font *f, const char *str)
+{
+    SDL_Color wh = { 255, 255, 255, 255 };
+    SDL_Surface *piece[MAX_PIECES];
+    int kind_of[MAX_PIECES];
+    int n = 0, total = 0;
+    int fh = TTF_FontHeight(f);
+    int gsz = (int)(fh * 0.60);
+    const char *p = str;
+
+    while (*p && n < MAX_PIECES) {
+        int kind = marker_kind(p);
+        if (kind >= 0) {
+            SDL_Surface *g = glyph_surface(kind, gsz);
+            if (g) {
+                kind_of[n] = kind;
+                piece[n++] = g;
+                total += g->w + 3;
+            }
+            p += 3;
+            continue;
+        }
+        char run[512];
+        size_t k = 0;
+        while (*p && k < sizeof run - 1 && marker_kind(p) < 0) {
+            run[k++] = *p++;
+        }
+        run[k] = '\0';
+        if (k == 0) {
+            break;
+        }
+        SDL_Surface *t = TTF_RenderUTF8_Blended(f, run, wh);
+        if (t) {
+            kind_of[n] = -1;
+            piece[n++] = t;
+            total += t->w;
+        }
+    }
+    if (n == 0) {
+        return NULL;
+    }
+
+    SDL_Surface *out = SDL_CreateRGBSurfaceWithFormat(0, total, fh, 32,
+                                                      SDL_PIXELFORMAT_RGBA32);
+    if (out) {
+        SDL_FillRect(out, NULL, SDL_MapRGBA(out->format, 0, 0, 0, 0));
+        int cx = 0;
+        for (int i = 0; i < n; i++) {
+            SDL_SetSurfaceBlendMode(piece[i], SDL_BLENDMODE_NONE);
+            int y = (kind_of[i] < 0) ? 0 : (fh - piece[i]->h) / 2 + 1;
+            SDL_Rect d = { cx + (kind_of[i] < 0 ? 0 : 2), y,
+                           piece[i]->w, piece[i]->h };
+            SDL_BlitSurface(piece[i], NULL, out, &d);
+            cx += piece[i]->w + (kind_of[i] < 0 ? 0 : 3);
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        SDL_FreeSurface(piece[i]);
+    }
+    return out;
+}
+
 SDL_Surface *pcc_ui_render(TTF_Font *f, const char *str)
 {
     if (!f || !str) {
         return NULL;
+    }
+    if (strchr(str, '{')) {
+        SDL_Surface *l = render_legend(f, str);
+        if (l) {
+            return l;
+        }
     }
     SDL_Color wh = { 255, 255, 255, 255 };
     return TTF_RenderUTF8_Blended(f, str[0] ? str : " ", wh);
@@ -31,9 +219,20 @@ void pcc_ui_blit(SDL_Surface *dst, SDL_Surface *txt, int x, int y)
     SDL_BlitSurface(txt, NULL, dst, &d);
 }
 
+static PccUiBackdrop g_backdrop;
+
+void pcc_ui_set_backdrop(PccUiBackdrop fn)
+{
+    g_backdrop = fn;
+}
+
 void pcc_ui_header(SDL_Surface *s, SDL_Surface *titleTx)
 {
     if (!s) {
+        return;
+    }
+    if (g_backdrop) {
+        g_backdrop(s);
         return;
     }
     Uint32 bg    = SDL_MapRGB(s->format, 0x0b, 0x0e, 0x14);
@@ -75,7 +274,7 @@ int pcc_ui_entry(SDL_Window *win, TTF_Font *f, SDL_Surface *titleTx,
     const int n = (int)strlen(charset);
     const int cols = (n > 13) ? 13 : n;
     const int rows = (n + cols - 1) / cols;
-    const int cell = 92, gapc = 8;
+    const int cell = 80, gapc = 6;
     const int gridW = cols * cell + (cols - 1) * gapc;
     const int gx = (PCC_SCR_W - gridW) / 2;
     const int gy = 420;
@@ -96,7 +295,8 @@ int pcc_ui_entry(SDL_Window *win, TTF_Font *f, SDL_Surface *titleTx,
 
     SDL_Surface *titleLine = pcc_ui_render(f, title);
     SDL_Surface *hint = pcc_ui_render(f,
-        "D-pad: move   Cross: type   Square: delete   Triangle: accept   Circle: cancel");
+        "D-pad: move   " PCC_B_CROSS ": type   " PCC_B_SQUARE ": delete   "
+        PCC_B_TRIANGLE ": accept   " PCC_B_CIRCLE ": cancel");
 
     /* Drain any button presses left over from the screen that opened us. */
     SDL_PumpEvents();
@@ -193,7 +393,8 @@ int pcc_ui_confirm(SDL_Window *win, TTF_Font *f, SDL_Surface *titleTx,
 {
     SDL_Surface *q    = pcc_ui_render(f, question);
     SDL_Surface *d    = detail ? pcc_ui_render(f, detail) : NULL;
-    SDL_Surface *hint = pcc_ui_render(f, "Cross: yes   Circle: no");
+    SDL_Surface *hint = pcc_ui_render(f,
+        PCC_B_CROSS ": yes   " PCC_B_CIRCLE ": no");
     int answer = -1;
 
     /* Drain the press that opened us so it can't answer the question. */

@@ -44,7 +44,7 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.11.0"
+#define PCC_VERSION "1.12.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -121,7 +121,7 @@ static const char *CLOUD_TEXT[] = {
     "",
     "Steam Remote Play / Steam Link             see the Steam menu",
     "",
-    "R1: load my games   Square: reload   Circle: back",
+    "R1: load my games   {S}: reload   {O}: back",
     "",
     "Not sure where to get a token? See Signing in on the main menu.",
 };
@@ -136,7 +136,7 @@ static const char *HELP_TEXT[] = {
     "",
     "PlayStation Remote Play (works now).  No token. On the console you want to",
     "stream from: Settings > System > Remote Play > Link Device shows an 8-digit",
-    "PIN. In PCC: Remote Play > pick it > Square, then type the PIN. Pairing also",
+    "PIN. In PCC: Remote Play > pick it > {S}, then type the PIN. Pairing also",
     "asks once for your PSN Account ID, the short base64 string from your profile.",
     "",
     "PlayStation Plus cloud (built, not yet proven).  Needs a PS Plus Premium",
@@ -153,26 +153,26 @@ static const char *HELP_TEXT[] = {
     "",
     "Steam Remote Play (works now).  No token. On the PC: Steam >",
     "Settings > Remote Play > Enable Remote Play. In PCC: Steam > R1 finds the PC,",
-    "Square starts pairing and shows a 4-digit PIN - type THAT into Steam on the",
-    "PC under Settings > Remote Play > Pair Steam Link. Then Cross to play.",
+    "{S} starts pairing and shows a 4-digit PIN - type THAT into Steam on the",
+    "PC under Settings > Remote Play > Pair Steam Link. Then {X} to play.",
     "",
     "Steam has a second, different code: the security or connect code, which you",
     "set on the PC and the client gives on every connect. If a host asks for it,",
     "PCC prompts for it when streaming starts.",
     "",
     "Xbox Cloud Gaming (sign-in and browsing work; streaming does not yet).",
-    "No token to fetch by hand: Xbox Cloud > Cross shows a short code and a QR",
+    "No token to fetch by hand: Xbox Cloud > {X} shows a short code and a QR",
     "on screen. Scan the QR with a phone, or go to microsoft.com/link and type",
     "the code. The sign-in is kept on this console, so it is asked for once;",
-    "Square on that screen forgets it again.",
+    "{S} on that screen forgets it again.",
     "",
-    "Triangle then opens the game grid. The whole xCloud catalogue is browsable;",
+    "{T} then opens the game grid. The whole xCloud catalogue is browsable;",
     "an accent bar marks the ones your account can play, which needs Game Pass",
-    "Ultimate for anything beyond games you own outright. Cross does not launch",
+    "Ultimate for anything beyond games you own outright. {X} does not launch",
     "yet - the connection to Microsoft is made and encrypted, but the data",
     "channels fault before a stream starts.",
     "",
-    "Circle: back",
+    "{O}: back",
 };
 #define NHELP ((int)(sizeof(HELP_TEXT) / sizeof(HELP_TEXT[0])))
 
@@ -191,9 +191,25 @@ static const char *ABOUT_TEXT[] = {
     "Not affiliated with, endorsed by or sponsored by Sony Interactive",
     "Entertainment. No DRM circumvention; no copy of any game is made.",
     "",
-    "Circle: back",
+    "{O}: back",
 };
 #define NABOUT ((int)(sizeof(ABOUT_TEXT) / sizeof(ABOUT_TEXT[0])))
+
+/* What pcc_ui's busy, entry and confirm screens paint before their own
+ * content. They fetch the window surface and draw it themselves, so without
+ * this, choosing Remote Play threw the arcade away and showed a bare
+ * "Scanning for consoles..." page for a second before coming back - which is
+ * exactly the second screen that was not wanted.
+ *
+ * File scope because the hook carries no context and main() has one of each. */
+static PccHome    *g_home;
+static int        *g_sel;
+static TTF_Font  **g_small;
+
+static void home_backdrop(SDL_Surface *s)
+{
+    pcc_home_chrome(g_home, s, g_sel ? *g_sel : 0, g_small ? *g_small : NULL);
+}
 
 static SDL_Joystick *open_first_joystick(void)
 {
@@ -295,9 +311,8 @@ static void host_view_scan(HostView *hv, ChiakiLog *log, const PccHostStore *sto
         hv->n = 0;
         snprintf(hdr, sizeof hdr, "Discovery failed to start");
     } else {
-        snprintf(hdr, sizeof hdr,
-                 "Found %d   Cross: stream   Square: pair   Triangle: wake   R1: rescan   Circle: back",
-                 hv->n);
+        snprintf(hdr, sizeof hdr, "Found %d console%s on this network",
+                 hv->n, hv->n == 1 ? "" : "s");
     }
     hv->hdr = pcc_ui_render(f, hdr);
     host_view_build_rows(hv, store, f);
@@ -418,15 +433,23 @@ static int stick_step(SDL_Joystick *pad, int axis, int *held, Uint32 *next_at)
     return 0;
 }
 
-/* The game grid: five across, two rows on screen at a time. A tile is
- * 220x330, which is the 2:3 the store's posters come in. */
+/* The game grid: five across, two rows on screen at a time, sized to fit
+ * inside the tile rather than across the whole screen. A tile is 196x294,
+ * still the 2:3 the store's posters come in. */
 #define GRID_COLS 5
 #define GRID_ROWS 2
-#define GRID_GAP  30
+#define GRID_GAP  24
 #define GRID_X    ((PCC_SCR_W - (GRID_COLS * PCC_STORE_TILE_W \
                                  + (GRID_COLS - 1) * GRID_GAP)) / 2)
-#define GRID_Y    190
+#define GRID_Y    226
+#define GRID_PITCH (PCC_STORE_TILE_H + 44)
 #define GRID_PER_PAGE (GRID_COLS * GRID_ROWS)
+
+/* Signing in runs to forty-odd lines, which is three screenfuls of a tile
+ * this size. Pages, rather than a single column running off the bottom. */
+#define HELP_PITCH 32
+#define HELP_PER_PAGE 21
+#define HELP_PAGES ((NHELP + HELP_PER_PAGE - 1) / HELP_PER_PAGE)
 
 /* ---- Xbox sign-in ------------------------------------------------------
  *
@@ -630,13 +653,13 @@ static void settings_build_rows(const PccSettings *set, TTF_Font *f,
     labels[SET_ROW_ACCOUNT] = pcc_ui_render(f, "PSN Account ID");
     /* Shown masked on purpose: this screen can end up on a stream. */
     values[SET_ROW_ACCOUNT] = pcc_ui_render(f,
-        set->account_id[0] ? "set (Cross to change)" : "not set (Cross to enter)");
+        set->account_id[0] ? "set ({X} to change)" : "not set ({X} to enter)");
     labels[SET_ROW_NPSSO] = pcc_ui_render(f, "PSN token for cloud (NPSSO)");
     values[SET_ROW_NPSSO] = pcc_ui_render(f,
         set->npsso[0] ? (pcc_cloud_npsso_plausible(set->npsso)
-                         ? "set (Cross to change)"
-                         : "set, but looks wrong (Cross to redo)")
-                      : "not set (Cross to enter)");
+                         ? "set ({X} to change)"
+                         : "set, but looks wrong ({X} to redo)")
+                      : "not set ({X} to enter)");
 }
 
 int main(void)
@@ -792,9 +815,35 @@ int main(void)
     Uint32 accent = SDL_MapRGB(s->format, 0xc8, 0x1b, 0xd8);
     Uint32 white  = SDL_MapRGB(s->format, 0xff, 0xff, 0xff);
 
-    const int rowW = 900, rowH = 72, gap = 8;
+    /* Everything is laid out inside the tile now, not across the screen.
+     * rowW is what makes that true: the list screens draw from x-208 to
+     * x+rowW+150, and at 696 those land exactly on the tile's inner edges
+     * while x stays centred. */
+    const int rowW = 696, rowH = 72, gap = 8;
     const int x = (SCR_W - rowW) / 2;
-    const int y0 = 230;
+    const int y0 = 234;
+
+    /* The inside of the tile, and the clip rectangle that keeps content in
+     * it. Clipping rather than measuring: a long console name or an error
+     * from a library is cut at the tile's edge instead of running out across
+     * the arcade, whatever its length turns out to be. */
+    const SDL_Rect inner = { PCC_TILE_X + PCC_TILE_PAD,
+                             PCC_TILE_Y + PCC_TILE_PAD,
+                             PCC_TILE_W - 2 * PCC_TILE_PAD,
+                             PCC_TILE_H - 2 * PCC_TILE_PAD };
+    const int in_bot = PCC_TILE_Y + PCC_TILE_H - PCC_TILE_PAD;   /* 900 */
+    const int tx_x = PCC_TILE_X + 80;   /* left margin for the text screens */
+
+    /* The control panel's two lines. Each screen says what it wants there and
+     * the strings are rasterised only when they change: a legend with button
+     * glyphs is composited from several surfaces, so re-rendering it sixty
+     * times a second would be the most expensive thing on the screen. */
+    char legend[2][320];
+    char legend_shown[2][320];
+    SDL_Surface *legendTx[2] = { NULL, NULL };
+    memset(legend, 0, sizeof legend);
+    memset(legend_shown, 0, sizeof legend_shown);
+    int helpPage = 0;
 
     int sel = 0;
     int running = 1;
@@ -804,6 +853,12 @@ int main(void)
      * stays 0 and the plain menu is drawn instead. */
     static PccHome home;
     int have_home = (pcc_home_init(&home, s) == 0);
+    if (have_home) {
+        g_home  = &home;
+        g_sel   = &sel;
+        g_small = &fSmall;
+        pcc_ui_set_backdrop(home_backdrop);
+    }
 
     /* What each rail item is. The state line is filled in each frame from
      * what PCC actually knows, which is the whole point of the layout. */
@@ -908,6 +963,7 @@ int main(void)
                         settings_build_rows(&set, fItem, setLabelTx, setValueTx);
                         view = VIEW_SETTINGS;
                     } else if (sel == 6) {
+                        helpPage = 0;
                         view = VIEW_HELP;
                     } else if (sel == 7) {
                         view = VIEW_ABOUT;
@@ -940,7 +996,7 @@ int main(void)
                     int at = pcc_hosts_find(&store, h);
                     char st[200] = { 0 };
                     if (at < 0) {
-                        snprintf(st, sizeof st, "'%s' isn't paired yet - press Square", h->name);
+                        snprintf(st, sizeof st, "'%s' isn't paired yet - press {S}", h->name);
                     } else {
                         connect_busy(win, titleTx, fItem, &set);
                         {
@@ -1363,6 +1419,18 @@ int main(void)
                 continue;
             }
 
+            /* ---- signing in ---- */
+            if (view == VIEW_HELP) {
+                if ((b == BTN_R1 || b == BTN_DPDOWN) && helpPage < HELP_PAGES - 1) {
+                    helpPage++;
+                } else if ((b == BTN_L1 || b == BTN_DPUP) && helpPage > 0) {
+                    helpPage--;
+                } else if (b == BTN_CIRCLE) {
+                    view = VIEW_MENU;
+                }
+                continue;
+            }
+
             /* ---- about ---- */
             if (b == BTN_CIRCLE || b == BTN_CROSS) {
                 view = VIEW_MENU;
@@ -1393,20 +1461,22 @@ int main(void)
         if (!s) {
             break;
         }
-        /* Nothing navigates away from home any more. The room and the rail
-         * stay put and an opened item fills the panel in the middle, which
-         * is what the owner asked for - and every screen already laid out inside
-         * that rectangle, so none of them had to move.
+        /* Nothing navigates away from home. The room and the rail stay put
+         * and an opened screen fills the tile in the middle.
          *
-         * The generic header is only for the case where the art is missing:
-         * it opens with a full-screen fill, which under the plate would be
-         * 1920x1080 pixels written and immediately covered. */
+         * pcc_ui_header draws the arcade when a backdrop is installed and the
+         * blue/magenta bars when it is not, which is the fallback for an
+         * install whose artwork is missing - so one call covers both, and the
+         * busy and entry screens get the same treatment for free. */
         if (view == VIEW_MENU && have_home) {
             /* pcc_home_draw paints the whole frame below. */
-        } else if (have_home) {
-            pcc_home_chrome(&home, s, sel);
         } else {
             pcc_ui_header(s, titleTx);
+        }
+
+        legend[0][0] = legend[1][0] = '\0';
+        if (have_home && view != VIEW_MENU) {
+            SDL_SetClipRect(s, &inner);
         }
 
         if (view == VIEW_MENU && have_home) {
@@ -1492,7 +1562,7 @@ int main(void)
         } else if (view == VIEW_HOSTS) {
             pcc_ui_blit(s, hv.hdr, x - 180, y0 - 40);
             for (int i = 0; i < hv.n; i++) {
-                int y = y0 + 60 + i * 70;
+                int y = y0 + 56 + i * 62;
                 if (i == hv.sel) {
                     SDL_Rect hiRow = { x - 192, y - 6, rowW + 384, 60 };
                     SDL_FillRect(s, &hiRow, rowSel);
@@ -1509,17 +1579,21 @@ int main(void)
                     SDL_FreeSurface(none);
                 }
             }
-            pcc_ui_blit(s, hv.result, x - 180, SCR_H - 140);
+            pcc_ui_blit(s, hv.result, x - 180, in_bot - 36);
+            snprintf(legend[0], sizeof legend[0],
+                     PCC_B_CROSS ": stream    " PCC_B_SQUARE ": pair    "
+                     PCC_B_TRIANGLE ": wake    R1: rescan    "
+                     PCC_B_CIRCLE ": back");
         } else if (view == VIEW_PAIRED) {
             SDL_Surface *hdr = pcc_ui_render(fItem, store.count > 0
-                ? "Consoles PCC has pairing keys for   Square: unpair   Circle: back"
-                : "No paired consoles. Pair one from Remote Play.   Circle: back");
+                ? "Consoles PCC has pairing keys for"
+                : "No paired consoles. Pair one from Remote Play.");
             if (hdr) {
                 pcc_ui_blit(s, hdr, x - 180, y0 - 40);
                 SDL_FreeSurface(hdr);
             }
             for (int i = 0; i < store.count && i < PCC_HOSTS_MAX; i++) {
-                int y = y0 + 60 + i * 70;
+                int y = y0 + 56 + i * 62;
                 if (i == pv.sel) {
                     SDL_Rect hiRow = { x - 192, y - 6, rowW + 384, 60 };
                     SDL_FillRect(s, &hiRow, rowSel);
@@ -1528,40 +1602,35 @@ int main(void)
                 SDL_FillRect(s, &marker, accent);
                 pcc_ui_blit(s, pv.rows[i], x - 180, y);
             }
-            if (fSmall) {
-                SDL_Surface *note = pcc_ui_render(fSmall,
-                    "Unpairing only clears PCC's own keys. The console keeps its own list:"
-                    " remove PCC there under Settings > System > Remote Play.");
-                if (note) {
-                    pcc_ui_blit(s, note, x - 180, SCR_H - 200);
-                    SDL_FreeSurface(note);
-                }
-            }
-            pcc_ui_blit(s, pv.result, x - 180, SCR_H - 140);
+            pcc_ui_blit(s, pv.result, x - 180, in_bot - 36);
+            snprintf(legend[0], sizeof legend[0],
+                     PCC_B_SQUARE ": unpair    " PCC_B_CIRCLE ": back");
+            snprintf(legend[1], sizeof legend[1],
+                     "Unpairing clears only PCC's keys - the console keeps its "
+                     "own list, under Settings > System > Remote Play.");
         } else if (view == VIEW_SETTINGS) {
             for (int i = 0; i < SET_ROWS; i++) {
                 /* Pitch tightened for the ninth row: the stream profile, the
                  * exit combo and the two credentials. */
-                int y = y0 + i * 76;
-                SDL_Rect row = { x - 180, y, rowW + 360, 66 };
+                /* Nine rows inside the tile: the pitch is what it has to
+                 * be for the last one to land above the bottom edge. */
+                int y = y0 + i * 72;
+                SDL_Rect row = { x - 180, y, rowW + 360, 62 };
                 SDL_FillRect(s, &row, (i == setSel) ? rowSel : rowOff);
                 if (i == setSel) {
-                    SDL_Rect mark = { x - 208, y, 14, 66 };
+                    SDL_Rect mark = { x - 208, y, 14, 62 };
                     SDL_FillRect(s, &mark, accent);
                 }
                 pcc_ui_blit(s, setLabelTx[i], x - 150,
-                            y + (66 - (setLabelTx[i] ? setLabelTx[i]->h : 0)) / 2);
+                            y + (62 - (setLabelTx[i] ? setLabelTx[i]->h : 0)) / 2);
                 if (setValueTx[i]) {
                     pcc_ui_blit(s, setValueTx[i], x + rowW + 150 - setValueTx[i]->w,
-                                y + (66 - setValueTx[i]->h) / 2);
+                                y + (62 - setValueTx[i]->h) / 2);
                 }
             }
-            SDL_Surface *hint = pcc_ui_render(fSmall,
-                "Left/Right: change   Cross: change or enter   Circle: save and go back");
-            if (hint) {
-                pcc_ui_blit(s, hint, (SCR_W - hint->w) / 2, SCR_H - 110);
-                SDL_FreeSurface(hint);
-            }
+            snprintf(legend[0], sizeof legend[0],
+                     "Left/Right: change    " PCC_B_CROSS ": change or enter    "
+                     PCC_B_CIRCLE ": save and go back");
             {
                 /* Say what the display and the host allow, so a missing
                  * option reads as a limit rather than a bug. */
@@ -1580,29 +1649,20 @@ int main(void)
                     snprintf(cap, sizeof cap, "Up to %dp%d, H264 or H265.",
                              limits.max_res, limits.max_fps);
                 }
-                SDL_Surface *capTx = pcc_ui_render(fSmall, cap);
-                if (capTx) {
-                    pcc_ui_blit(s, capTx, (SCR_W - capTx->w) / 2, SCR_H - 70);
-                    SDL_FreeSurface(capTx);
-                }
+                snprintf(legend[1], sizeof legend[1], "%s", cap);
             }
         } else if (view == VIEW_CLOUD) {
             if (!cv.fetched) {
                 for (int i = 0; i < NCLOUD; i++) {
-                    pcc_ui_blit(s, cloudTx[i], 200, 220 + i * 46);
+                    pcc_ui_blit(s, cloudTx[i], tx_x, 200 + i * 44);
                 }
-                if (!set.npsso[0] && fItem) {
-                    SDL_Surface *w = pcc_ui_render(fItem,
-                        "No NPSSO set yet - Settings, bottom row.");
-                    if (w) {
-                        pcc_ui_blit(s, w, 200, SCR_H - 200);
-                        SDL_FreeSurface(w);
-                    }
+                if (!set.npsso[0]) {
+                    snprintf(legend[1], sizeof legend[1],
+                             "No NPSSO set yet - Settings, bottom row.");
                 }
             } else {
                 char hdr[200];
-                snprintf(hdr, sizeof hdr,
-                         "%d streamable title%s   Cross: play   R1/Square: reload   Circle: back",
+                snprintf(hdr, sizeof hdr, "%d streamable title%s",
                          cv.cat.count, cv.cat.count == 1 ? "" : "s");
                 SDL_Surface *h = pcc_ui_render(fSmall, hdr);
                 if (h) {
@@ -1625,27 +1685,29 @@ int main(void)
                     }
                     pcc_ui_blit(s, cv.rows[i], x - 180, y);
                 }
-                if (cv.cat.warning[0] && fSmall) {
-                    SDL_Surface *w = pcc_ui_render(fSmall, cv.cat.warning);
-                    if (w) {
-                        pcc_ui_blit(s, w, x - 180, SCR_H - 190);
-                        SDL_FreeSurface(w);
-                    }
+                if (cv.cat.warning[0]) {
+                    snprintf(legend[1], sizeof legend[1], "%s", cv.cat.warning);
                 }
             }
-            pcc_ui_blit(s, cv.result, x - 180, SCR_H - 140);
+            pcc_ui_blit(s, cv.result, x - 180, in_bot - 36);
+            snprintf(legend[0], sizeof legend[0],
+                     PCC_B_CROSS ": play    R1 / " PCC_B_SQUARE ": reload    "
+                     PCC_B_CIRCLE ": back");
         } else if (view == VIEW_STEAM) {
             char hdr[220];
             if (!sv.started) {
-                snprintf(hdr, sizeof hdr,
-                         "Steam Remote Play could not start.   Circle: back");
+                snprintf(hdr, sizeof hdr, "Steam Remote Play could not start.");
+                snprintf(legend[0], sizeof legend[0], PCC_B_CIRCLE ": back");
             } else if (!sv.scanned) {
-                snprintf(hdr, sizeof hdr,
-                         "Streams a PC running Steam.   R1: find my PC   Circle: back");
+                snprintf(hdr, sizeof hdr, "Streams a PC running Steam.");
+                snprintf(legend[0], sizeof legend[0],
+                         "R1: find my PC    " PCC_B_CIRCLE ": back");
             } else {
-                snprintf(hdr, sizeof hdr,
-                         "%d PC%s   Cross: play   Square: pair   R1: rescan   Circle: back",
+                snprintf(hdr, sizeof hdr, "%d PC%s on this network",
                          sv.st.count, sv.st.count == 1 ? "" : "s");
+                snprintf(legend[0], sizeof legend[0],
+                         PCC_B_CROSS ": play    " PCC_B_SQUARE ": pair    "
+                         "R1: rescan    " PCC_B_CIRCLE ": back");
             }
             SDL_Surface *h = pcc_ui_render(fSmall, hdr);
             if (h) {
@@ -1653,7 +1715,7 @@ int main(void)
                 SDL_FreeSurface(h);
             }
             for (int i = 0; i < sv.st.count && i < PCC_STEAM_MAX_HOSTS; i++) {
-                int y = y0 + 40 + i * 60;
+                int y = y0 + 36 + i * 56;
                 if (i == sv.sel) {
                     SDL_Rect hiRow = { x - 192, y - 6, rowW + 384, 56 };
                     SDL_FillRect(s, &hiRow, rowSel);
@@ -1671,25 +1733,16 @@ int main(void)
                     }
                     SDL_Surface *l = pcc_ui_render(fSmall, line);
                     if (l) {
-                        pcc_ui_blit(s, l, x - 180, 770 + i * 28);
+                        pcc_ui_blit(s, l, x - 180, 760 + i * 28);
                         SDL_FreeSurface(l);
                     }
                 }
             }
-            if (fSmall) {
-                char foot[260];
-                snprintf(foot, sizeof foot,
-                    "Pair once per PC: Square shows a PIN to type into Steam > Settings > "
-                    "Remote Play > Pair Steam Link.  Hold %s to leave a stream. "
-                    "Decode is software, so 720p is the safer setting.",
-                    pcc_settings_exit_name(set.exit_combo));
-                SDL_Surface *note = pcc_ui_render(fSmall, foot);
-                if (note) {
-                    pcc_ui_blit(s, note, x - 180, SCR_H - 170);
-                    SDL_FreeSurface(note);
-                }
-            }
-            pcc_ui_blit(s, sv.result, x - 180, SCR_H - 120);
+            pcc_ui_blit(s, sv.result, x - 180, in_bot - 36);
+            snprintf(legend[1], sizeof legend[1],
+                     PCC_B_SQUARE " shows a PIN to type into Steam > Settings > "
+                     "Remote Play > Pair Steam Link.  Hold %s to leave a stream.",
+                     pcc_settings_exit_name(set.exit_combo));
         } else if (view == VIEW_XBOX) {
             /* One read of the shared state per frame. */
             SDL_LockMutex(xv.mu);
@@ -1705,22 +1758,25 @@ int main(void)
             char hdr[220];
             if (busy && code[0]) {
                 snprintf(hdr, sizeof hdr,
-                         "Sign in to Xbox - scan the code or type it in."
-                         "   Circle: back");
+                         "Sign in to Xbox - scan the code or type it in.");
+                snprintf(legend[0], sizeof legend[0], PCC_B_CIRCLE ": back");
             } else if (busy) {
-                snprintf(hdr, sizeof hdr, "Signing in...   Circle: back");
+                snprintf(hdr, sizeof hdr, "Signing in...");
+                snprintf(legend[0], sizeof legend[0], PCC_B_CIRCLE ": back");
             } else if (xv.store_ready) {
-                snprintf(hdr, sizeof hdr,
-                         "Signed in - %s.   Triangle: browse games"
-                         "   Square: forget   Circle: back",
-                         xv.store_status);
+                snprintf(hdr, sizeof hdr, "Signed in - %s.", xv.store_status);
+                snprintf(legend[0], sizeof legend[0],
+                         PCC_B_TRIANGLE ": browse games    "
+                         PCC_B_SQUARE ": forget    " PCC_B_CIRCLE ": back");
             } else if (stored) {
-                snprintf(hdr, sizeof hdr,
-                         "This console is signed in to Xbox."
-                         "   Cross: sign in again   Square: forget   Circle: back");
+                snprintf(hdr, sizeof hdr, "This console is signed in to Xbox.");
+                snprintf(legend[0], sizeof legend[0],
+                         PCC_B_CROSS ": sign in again    " PCC_B_SQUARE ": forget    "
+                         PCC_B_CIRCLE ": back");
             } else {
-                snprintf(hdr, sizeof hdr,
-                         "Not signed in.   Cross: sign in   Circle: back");
+                snprintf(hdr, sizeof hdr, "Not signed in.");
+                snprintf(legend[0], sizeof legend[0],
+                         PCC_B_CROSS ": sign in    " PCC_B_CIRCLE ": back");
             }
             SDL_Surface *h = pcc_ui_render(fSmall, hdr);
             if (h) {
@@ -1764,43 +1820,39 @@ int main(void)
             if (detail[0]) {
                 SDL_Surface *d = pcc_ui_render(fItem, detail);
                 if (d) {
-                    pcc_ui_blit(s, d, x - 180, SCR_H - 260);
+                    pcc_ui_blit(s, d, x - 180, in_bot - 110);
                     SDL_FreeSurface(d);
                 }
             }
-            if (fSmall) {
-                const char *note;
-                if (result == 2) {
-                    note = "The sign-in worked. Cloud streaming needs a Game "
-                           "Pass plan that includes it.";
-                } else if (stage == (int)XC_STAGE_DONE) {
-                    note = "Kept on this console, so there is no code next "
-                           "time. Square forgets it.";
-                } else {
-                    note = "The code is entered on a phone or a computer, not "
-                           "here. Nothing is typed on the console.";
-                }
-                SDL_Surface *n = pcc_ui_render(fSmall, note);
-                if (n) {
-                    pcc_ui_blit(s, n, x - 180, SCR_H - 200);
-                    SDL_FreeSurface(n);
-                }
+            if (result == 2) {
+                snprintf(legend[1], sizeof legend[1],
+                         "The sign-in worked. Cloud streaming needs a Game Pass "
+                         "plan that includes it.");
+            } else if (stage == (int)XC_STAGE_DONE) {
+                snprintf(legend[1], sizeof legend[1],
+                         "Kept on this console, so there is no code next time. "
+                         PCC_B_SQUARE " forgets it.");
+            } else {
+                snprintf(legend[1], sizeof legend[1],
+                         "The code is entered on a phone or a computer, not "
+                         "here. Nothing is typed on the console.");
             }
         } else if (view == VIEW_GAMES) {
             int n = xv.store.count;
             int rows = n > 0 ? (n + GRID_COLS - 1) / GRID_COLS : 0;
 
             char hdr[240];
-            snprintf(hdr, sizeof hdr,
-                     "%d game%s, %d playable   row %d/%d   "
-                     "D-pad: move   L1/R1: page   Circle: back",
+            snprintf(hdr, sizeof hdr, "%d game%s, %d playable   -   row %d/%d",
                      n, n == 1 ? "" : "s", xv.store.playable_count,
                      rows ? xv.top_row + 1 : 0, rows);
             SDL_Surface *h = pcc_ui_render(fSmall, hdr);
             if (h) {
-                pcc_ui_blit(s, h, GRID_X, GRID_Y - 46);
+                pcc_ui_blit(s, h, GRID_X, GRID_Y - 42);
                 SDL_FreeSurface(h);
             }
+            snprintf(legend[0], sizeof legend[0],
+                     "D-pad: move    L1 / R1: page    " PCC_B_CROSS ": play    "
+                     PCC_B_CIRCLE ": back");
 
             for (int cell = 0; cell < GRID_PER_PAGE; cell++) {
                 int idx = (xv.top_row * GRID_COLS) + cell;
@@ -1810,7 +1862,7 @@ int main(void)
                 int col = cell % GRID_COLS;
                 int row = cell / GRID_COLS;
                 int tx = GRID_X + col * (PCC_STORE_TILE_W + GRID_GAP);
-                int ty = GRID_Y + row * (PCC_STORE_TILE_H + 80);
+                int ty = GRID_Y + row * GRID_PITCH;
 
                 /* Ask for this tile's artwork, and say where focus is so the
                  * worker keeps what is on screen and evicts what is not. */
@@ -1868,38 +1920,52 @@ int main(void)
             /* The focused game's full name, and whatever the last action
              * said, along the bottom. */
             if (n > 0 && xv.sel < n) {
-                SDL_Surface *big = pcc_ui_render(fItem,
-                                                 xv.store.t[xv.sel].name[0]
-                                                     ? xv.store.t[xv.sel].name
-                                                     : xv.store.t[xv.sel].title_id);
-                if (big) {
-                    pcc_ui_blit(s, big, GRID_X, SCR_H - 112);
-                    SDL_FreeSurface(big);
-                }
+                snprintf(legend[1], sizeof legend[1], "%s",
+                         xv.store.t[xv.sel].name[0]
+                             ? xv.store.t[xv.sel].name
+                             : xv.store.t[xv.sel].title_id);
             }
-            if (fSmall) {
-                SDL_LockMutex(xv.mu);
-                char note[256];
-                snprintf(note, sizeof note, "%s", xv.detail);
-                SDL_UnlockMutex(xv.mu);
-                if (note[0]) {
-                    SDL_Surface *nn = pcc_ui_render(fSmall, note);
-                    if (nn) {
-                        pcc_ui_blit(s, nn, GRID_X, SCR_H - 60);
-                        SDL_FreeSurface(nn);
-                    }
-                }
+            SDL_LockMutex(xv.mu);
+            if (xv.detail[0]) {
+                snprintf(legend[1], sizeof legend[1], "%s", xv.detail);
             }
+            SDL_UnlockMutex(xv.mu);
         } else if (view == VIEW_HELP) {
             /* Tighter leading than the other text screens: this one is long,
              * and splitting it over two pages would bury the thing people came
              * looking for. */
-            for (int i = 0; i < NHELP; i++) {
-                pcc_ui_blit(s, helpTx[i], 200, 170 + i * 34);
+            int first = helpPage * HELP_PER_PAGE;
+            for (int i = first; i < NHELP && i < first + HELP_PER_PAGE; i++) {
+                pcc_ui_blit(s, helpTx[i], tx_x, 196 + (i - first) * HELP_PITCH);
             }
+            snprintf(legend[0], sizeof legend[0],
+                     "page %d/%d    L1 / R1: turn    " PCC_B_CIRCLE ": back",
+                     helpPage + 1, HELP_PAGES);
         } else if (view == VIEW_ABOUT) {
             for (int i = 0; i < NABOUT; i++) {
-                pcc_ui_blit(s, aboutTx[i], 200, 200 + i * 46);
+                pcc_ui_blit(s, aboutTx[i], tx_x, 200 + i * 44);
+            }
+            snprintf(legend[0], sizeof legend[0], PCC_B_CIRCLE ": back");
+        }
+
+        /* Out of the tile, and onto the control panel below it. */
+        SDL_SetClipRect(s, NULL);
+        if (have_home && view != VIEW_MENU) {
+            for (int i = 0; i < 2; i++) {
+                if (strcmp(legend[i], legend_shown[i]) != 0) {
+                    if (legendTx[i]) {
+                        SDL_FreeSurface(legendTx[i]);
+                    }
+                    legendTx[i] = (legend[i][0] && fSmall)
+                                      ? pcc_ui_render(fSmall, legend[i]) : NULL;
+                    snprintf(legend_shown[i], sizeof legend_shown[i], "%s",
+                             legend[i]);
+                }
+                if (legendTx[i]) {
+                    pcc_ui_blit(s, legendTx[i],
+                                PCC_TILE_X + (PCC_TILE_W - legendTx[i]->w) / 2,
+                                i ? PCC_STRIP_L2 : PCC_STRIP_L1);
+                }
             }
         }
 
@@ -1935,6 +2001,9 @@ int main(void)
     free_surfaces(sv.rows, PCC_STEAM_MAX_HOSTS);
     if (sv.result) SDL_FreeSurface(sv.result);
     if (sv.started) pcc_steam_fini(&sv.st);
+    if (legendTx[0]) SDL_FreeSurface(legendTx[0]);
+    if (legendTx[1]) SDL_FreeSurface(legendTx[1]);
+    pcc_ui_set_backdrop(NULL);
     pcc_home_fini(&home);
     /* A sign-in still polling cannot be interrupted - curl is inside a
      * blocking request - so it is detached rather than waited for, and the

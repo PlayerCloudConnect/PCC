@@ -412,7 +412,7 @@ int pcc_steam_request(PccSteam *st, int at, const PccSettings *set,
         return -1;
     }
     if (st->stream_result == IHS_StreamingUnauthorized) {
-        snprintf(status, status_sz, "Not paired with %s yet - press Square",
+        snprintf(status, status_sz, "Not paired with %s yet - press {S}",
                  st->hosts[at].name);
         return -1;
     }

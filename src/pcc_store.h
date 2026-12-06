@@ -34,8 +34,10 @@
 #define PCC_STORE_ART_MAX 32
 
 /* Tile size the artwork is scaled to, 2:3 as the posters are. */
-#define PCC_STORE_TILE_W 220
-#define PCC_STORE_TILE_H 330
+/* Sized to fit five across inside the home screen's tile, at the 2:3
+ * the store's posters come in. */
+#define PCC_STORE_TILE_W 196
+#define PCC_STORE_TILE_H 294
 
 typedef struct PccStoreTitle {
     char title_id[128];   /* what a session is started with */
