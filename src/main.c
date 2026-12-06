@@ -75,9 +75,34 @@ int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
  */
 static void boot_log(const char *msg)
 {
-    int fd = open(PCC_DIR "/boot.log", O_WRONLY | O_CREAT | O_APPEND, 0777);
+    /* At runtime the app folder is mounted READ-ONLY, so PCC_DIR is the
+     * one place this cannot write - which is why the first attempt at a
+     * boot trace produced no file and looked like a crash before main().
+     * These are tried in order and the first that opens is kept. */
+    static const char *paths[] = {
+        "/data/pcc/boot.log",
+        "/data/pcc-boot.log",
+        "/user/data/pcc-boot.log",
+        PCC_DIR "/boot.log",
+        NULL
+    };
+    static const char *chosen;
+    int fd = -1;
+    int i;
 
     printf("[PCC] %s\n", msg);
+
+    if (chosen) {
+        fd = open(chosen, O_WRONLY | O_CREAT | O_APPEND, 0777);
+    } else {
+        for (i = 0; paths[i]; i++) {
+            fd = open(paths[i], O_WRONLY | O_CREAT | O_TRUNC, 0777);
+            if (fd >= 0) {
+                chosen = paths[i];
+                break;
+            }
+        }
+    }
     if (fd >= 0) {
         write(fd, msg, strlen(msg));
         write(fd, "\n", 1);
@@ -709,13 +734,10 @@ static void settings_build_rows(const PccSettings *set, TTF_Font *f,
 
 int main(void)
 {
-    {   /* start the boot trace empty, so it describes this run */
-        int fd = open(PCC_DIR "/boot.log", O_WRONLY | O_CREAT | O_TRUNC, 0777);
-        if (fd >= 0) {
-            close(fd);
-        }
-    }
     boot_log("main() reached, v" PCC_VERSION);
+    /* On screen, because a notification needs no writable path and no
+     * stdout. If the owner sees this, main() ran; if he does not, it did not. */
+    pcc_notify("PCC: main() reached");
 
     char chiaki_status[96];
     ChiakiLog chiaki_log_obj;
@@ -796,6 +818,7 @@ int main(void)
      * Harmless as a payload: there is no splash up, and the call just
      * returns. */
     boot_log("window ok, hiding splash");
+    pcc_notify("PCC: window created");
     sceSystemServiceHideSplashScreen();
 
     boot_log("splash hidden, playing intro");
