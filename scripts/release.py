@@ -30,6 +30,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import zipfile
 
@@ -123,6 +124,16 @@ def main():
     folder = os.path.join(dist, "PCC")
     if not os.path.isdir(folder):
         sys.exit("ERROR: %s missing - run `make package` first" % folder)
+
+    # `make release` runs `package` first, and package copies
+    # sce_sys/param.json into the folder BEFORE sync_param above has touched
+    # it. Without this line the archive ships the PREVIOUS release's version
+    # forever: 1.15.0's zip went out declaring 01.009.002. Overwrite the
+    # staged copy rather than reordering the Makefile, so the archive is
+    # correct however the folder came to be staged.
+    staged = os.path.join(folder, "sce_sys", "param.json")
+    if os.path.isfile(staged):
+        shutil.copyfile(os.path.join(ROOT, "sce_sys", "param.json"), staged)
 
     out = os.path.join(dist, "PCC-%s.zip" % ver)
     # Deterministic order, so two builds of the same tree give the same
