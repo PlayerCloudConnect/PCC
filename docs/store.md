@@ -164,3 +164,41 @@ ihslib - all built for the payload environment.
 One other thing needed either way: a **public GitHub repository**, since the
 catalogue points at a release in one and verifies the publisher. PCC's history
 is local only.
+
+## The home-screen tile: don't build a forwarder, use the one that exists
+
+Measured on the console, 2026-12-06, after four attempts at hand-building a
+native tile for PCC (`tools/pcclaunch`, `tools/pccstage`).
+
+Every homebrew app in `/data/homebrew` that actually launches ships
+`sce_module/libc.prx` next to a real native `eboot.bin`:
+
+| app | eboot.bin | sce_module |
+|---|---|---|
+| PPSA99350 Steam Remote Play | 1,483,590 | libc.prx |
+| PPSA99930 Forwarder Manager | 32,345,904 | libc.prx |
+| PPSA99002 ProsperoLight | 59,176,476 | libc.prx |
+| **PPSA99777 PCC (ours)** | **5,408** | **none** |
+
+PCC's is a freestanding stub with no modules, and it never reaches `main` -
+with per-line tracing it still leaves no log, while a payload writing to the
+same directory succeeds. Closing that gap means building against the native
+toolchain, which is the native port, not a stub.
+
+Two of those apps carry a `lapy-manifest.json`:
+
+```json
+{ "mode": "elf-helper", "schema": "lapy-owned-build/1",
+  "target_title": "PPSA99930", "validated_firmware": ["12.02"] }
+```
+
+**Lapy wraps an ELF payload inside a fake-signed native app** - which is
+exactly what a forwarder is, and exactly what `tools/pcclaunch` was trying
+to be by hand. PPSA99930 is named *Forwarder Manager* and ships
+`assets/forwarder-template` and `assets/launcher`.
+
+So the tile is not a thing to build here. Open Forwarder Manager on the
+console and point it at `/data/homebrew/PCC/pcc.elf`. `tools/pcclaunch` and
+`tools/pccstage` stay in the tree because what they established is written
+down in their comments, but neither should be developed further.
+
