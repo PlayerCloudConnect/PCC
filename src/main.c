@@ -55,8 +55,20 @@
  * running - which is why PCC has gone this long without it and why the
  * native build failed where the payload works. */
 int sceSystemServiceHideSplashScreen(void);
+int sceSystemServiceLoadExec(const char *, const char **);
 
-#define PCC_VERSION "1.16.0"
+/* native/pcc_heap.c sets this if PCC's heap had to fall back to
+ * write-combined memory instead of the cached kind. That costs roughly a
+ * factor of sixty - it is what made the first working native build run at one
+ * frame per second - so it is worth a line in the trace rather than being
+ * left to be felt and not understood.
+ *
+ * WEAK on purpose: pcc_heap.c is linked into the native app build only, and
+ * the websrv payload must keep building without it. Undefined and weak
+ * resolves to a null address, which is what the guard below tests. */
+extern int pcc_dm_slow __attribute__((weak));
+
+#define PCC_VERSION "1.17.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -735,6 +747,9 @@ static void settings_build_rows(const PccSettings *set, TTF_Font *f,
 int main(void)
 {
     boot_log("main() reached, v" PCC_VERSION);
+    if (&pcc_dm_slow != NULL && pcc_dm_slow) {
+        boot_log("WARNING: heap is write-combined, not cached - expect ~1 fps");
+    }
     /* On screen, because a notification needs no writable path and no
      * stdout. If this appears, main() ran; if it does not, it did not - that
      * is what it is for, and it stayed through six rejected builds that never
@@ -2252,13 +2267,18 @@ int main(void)
     free_surfaces(aboutTx, NABOUT);
     host_view_clear(&hv);
     if (hv.result) SDL_FreeSurface(hv.result);
+    /* The shutdown is traced because it crashed once as a native title, and
+     * a crash on the way out is still a crash the user sees. */
+    boot_log("shutting down");
     free_surfaces(pv.rows, PCC_HOSTS_MAX);
     if (pv.result) SDL_FreeSurface(pv.result);
     free_surfaces(cv.rows, PCC_CLOUD_MAX_TITLES);
     if (cv.result) SDL_FreeSurface(cv.result);
     free_surfaces(sv.rows, PCC_STEAM_MAX_HOSTS);
     if (sv.result) SDL_FreeSurface(sv.result);
+    boot_log("surfaces freed");
     if (sv.started) pcc_steam_fini(&sv.st);
+    boot_log("steam fini done");
     free_surfaces(xv.tile_tx, GRID_PER_PAGE);
     if (legendTx[0]) SDL_FreeSurface(legendTx[0]);
     if (legendTx[1]) SDL_FreeSurface(legendTx[1]);
@@ -2281,14 +2301,51 @@ int main(void)
             SDL_DestroyMutex(xv.mu);
         }
     }
+    boot_log("threads settled");
     if (fItem) TTF_CloseFont(fItem);
     if (fSmall) TTF_CloseFont(fSmall);
     if (fBig) TTF_CloseFont(fBig);
     if (have_text) TTF_Quit();
+    boot_log("fonts closed");
     if (pad) SDL_JoystickClose(pad);
+    boot_log("pad closed");
     pcc_notify("PCC: closed");
     SDL_DestroyWindow(win);
+    boot_log("window destroyed");
     SDL_Quit();
+    boot_log("SDL_Quit done");
     printf("[PCC] exit\n");
+    #ifdef PCC_NATIVE_APP
+    /* How a PS5 title actually quits, and ONLY as a title.
+     *
+     * Not by returning from main, and not by _exit either - both were tried
+     * and both ended in the system reporting a crash, AFTER a shutdown the
+     * boot trace shows completing in full. The process was dying rather than
+     * being exited, and the system reports that for what it looks like.
+     *
+     * SDL has had the answer all along, in the main shim PCC does not use:
+     * src/main/ps5/SDL_ps5_main.c wraps SDL_main and ends with exactly this
+     * call. PCC defines its own main and links without SDL2main, so it never
+     * ran that line.
+     *
+     * The chase before finding it is worth recording, because all of it was
+     * wrong: C++ static destructors (this binary's .fini_array has ZERO
+     * entries, so _fini walks nothing), the atexit chain, and the loader's
+     * teardown callback. Under _exit none of them ran and it still crashed.
+     * The fault was never in the teardown.
+     *
+     * GUARDED, and that guard is not cosmetic. As a websrv payload PCC runs
+     * inside a hijacked SceSysCore - a system process - and this call asks
+     * the system to exit the CURRENT app. Aiming that at SceSysCore is not
+     * something to find out about by accident, and the payload has always
+     * exited cleanly by returning, so it keeps doing that.
+     *
+     * This does not return. */
+    sceSystemServiceLoadExec("exit", 0);
+
+    /* Only reached if the system refuses, which would be new. */
+    _exit(0);
+#endif
+
     return 0;
 }

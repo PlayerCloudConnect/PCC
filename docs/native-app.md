@@ -248,6 +248,94 @@ Measured twice, and it cost two launches: it faults and takes the process
 with it. It is a FreeBSD syscall wrapper in the static libc, not something a
 title gets memory from. Recorded so nobody spends a third launch on it.
 
+## PCC itself, as a native app
+
+Everything above was measured with a probe. This is the real 43 MB, built by
+`scripts/build-native.sh`, installed by `scripts/install-native.sh`, running
+from the home screen:
+
+    eboot.bin   33 MB, integrity valid
+    imports     297 strong, 0 null slots
+    modules     11, all .prx, libkernel (not libkernel_web)
+    frame rate  60-62 fps
+    exit        clean
+
+### What the link needed beyond the probe
+
+- **The C++ and C runtimes, named explicitly.** 161 undefined symbols on the
+  first attempt, 142 of them `std::`. PCC's payload link goes through the C++
+  driver, which adds `libc++`, `libc++abi`, `libunwind`, `libpthread` and
+  `libc` silently; a raw `lld` link does not.
+- **`-pthread` removed.** pkg-config emits it, `ld.lld` rejects it; it is a
+  driver flag meaning `-lpthread`.
+- **The unwind linker script.** Four symbols - `__eh_frame_start/end`,
+  `__eh_frame_hdr_start/end` - which the SDK's libunwind locates unwind tables
+  through, which the payload script defines and `ps5-pie.ld` does not.
+  Upstream already had the variant for their own shader compiler's C++.
+
+C++ **exceptions work**, which `docs/native-app.md` previously listed as the
+open risk. The link asks for `std::current_exception`,
+`std::rethrow_exception` and `std::runtime_error` - libdatachannel's API
+throws - and `libc++abi` plus `libunwind` satisfy all of it. The xCloud
+backend is in, not cut out. Audio and joystick came up too:
+`SDL_Init(VIDEO | JOYSTICK | AUDIO)` succeeds.
+
+`-z nodynamic-undefined-weak` was dropped from both recipes. It came from
+XPS360's script and this lld reports it as an unknown `-z` value, so it had
+never done anything.
+
+### Three bugs, and none of them was where it looked
+
+**1 fps: the heap's memory type.** PCC's first working native build ran at
+about one frame per second. `pcc_heap.c` had copied SDL's framebuffer
+allocation wholesale - memory type 3, protection 0x33. Type 3 is
+write-combined, which is right for a buffer the display scans out of and the
+CPU only writes, and wrong for a heap, because a CPU **read** from
+write-combined memory does not go through the cache. PCC's whole working set
+was there: ffmpeg's frames, SDL's shadow surface, every blit source, every
+structure the UI walks. Type 0 (WB_ONION, cached) with protection 0x3 took it
+to 60-62 fps. Two constants.
+
+**The intro: `sceImeDialogGetStatus`.** PCC stopped at "splash hidden, playing
+intro". SDL's `PS5_Keyboard_PumpEvents` opens with `PS5_ImeDialog_PumpEvents()`,
+which calls `sceImeDialogGetStatus()` **before** the `g_keyboard_handle <= 0`
+guard that protects the rest of that function - on an IME nothing has
+initialised. Same shape as `sceKeyboardInit`, and the intro's `SDL_PumpEvents`
+is PCC's first pump. Wrapped to report "no dialog" until an
+`sceImeDialogInit` actually succeeds, so the on-screen keyboard still works if
+it can.
+
+**The crash on exit: PCC was never crashing.** The shutdown trace completes in
+full - surfaces, threads, fonts, pad, window, `SDL_Quit`. Everything suspected
+was wrong: C++ static destructors (`.fini_array` has **zero** entries, so
+`_fini` walks nothing), the atexit chain, the loader's teardown callback. An
+`_exit(0)` straight from main skipped all three and it **still** crashed.
+
+A PS5 title does not end by exiting its process; it asks the system to exit
+it. SDL has the answer in the main shim PCC does not use -
+`src/main/ps5/SDL_ps5_main.c` ends with `sceSystemServiceLoadExec("exit", 0)`.
+PCC defines its own `main` and links without `SDL2main`, so it never ran that
+line. The process died and the system reported it for what it looked like.
+
+That call is **guarded by `PCC_NATIVE_APP`**, and the guard is not cosmetic:
+as a websrv payload PCC runs inside a hijacked SceSysCore, and this call asks
+the system to exit the *current* app. The payload exits cleanly by returning
+and keeps doing that. The two builds therefore no longer share objects -
+`scripts/build-native.sh` compiles into `build/native-obj` with that define.
+
+### Diagnostics that had to be fixed first
+
+`pcc_diag` wrote only `/data/pcc/diag.log`. In a title that directory is
+`drwx------` and owned by another user, so every line went nowhere and the log
+looked merely silent. `main.c`'s `boot_log` had already solved this with a
+list of candidate paths; `pcc_diag` now does the same, with the same flags and
+mode, because that is the one logger on this console proven to produce a file
+from inside a title.
+
+PCC's shutdown is now traced at seven points permanently. A crash on the way
+out is still a crash the user sees, and that trace is what proved PCC was not
+the one crashing.
+
 ## Status
 
 | | |
@@ -257,21 +345,19 @@ title gets memory from. Recorded so nobody spends a third launch on it.
 | libc.prx shippable | **proven** |
 | SDL video in a title | **proven** |
 | keyboard | worked around (`--wrap`) |
-| heap | **solved** - dlmalloc over direct memory, 976 MiB, all checks pass |
+| heap | **solved** - dlmalloc over CACHED direct memory, 976 MiB |
 | SDL window + surface + flips | **proven** - 1920x1080, 120 frames |
+| **PCC itself as a native app** | **running, 60-62 fps, clean exit** |
+| C++ exceptions (xCloud) | **working** - libc++abi + libunwind link and run |
+| audio, joystick | **working** - `SDL_Init` with all three subsystems succeeds |
 
-Every blocker found is cleared. What the real port still has to face, none of
-it known to be a problem:
+What is NOT yet verified, because it needs a stream rather than a launch:
 
 | | |
 | --- | --- |
-| PCC's own libc gaps | this probe needed one symbol; ffmpeg, curl and OpenSSL will want more, and the link names each one |
-| C++ exceptions (xCloud, libdatachannel) | untested. `libunwind.a` and `libc++abi.a` ARE in this SDK, and `ps5-pie.ld` lays out `.eh_frame`, so it is not ruled out |
-| audio | `SDL_AUDIODRIVER=ps5` / `libSceAudioOut` untested in a title |
-| pad | `scePadInit` and `scePadOpen` both answered here; `SDL_INIT_JOYSTICK` untested |
-
-The route is proven and nothing is known to block it. PCC does not have it
-yet.
+| Remote Play, Steam, xCloud streaming | the backends link and initialise; none has been run end to end as a title |
+| settings persistence | `PCC_DIR/settings.cfg` sits in the app folder, which a title mounts READ-ONLY. PCC runs on defaults; saving is expected to fail |
+| the websrv payload | still builds and still the route that is proven for streaming. Verified unaffected: the payload binary contains no `sceSystemServiceLoadExec` |
 
 ## The log
 
