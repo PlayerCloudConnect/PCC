@@ -56,7 +56,7 @@
  * native build failed where the payload works. */
 int sceSystemServiceHideSplashScreen(void);
 
-#define PCC_VERSION "1.15.0"
+#define PCC_VERSION "1.16.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
