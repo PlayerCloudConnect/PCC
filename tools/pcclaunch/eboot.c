@@ -48,6 +48,7 @@
 #define O_WRONLY    0x0001
 #define O_CREAT     0x0200
 #define O_TRUNC     0x0400
+#define O_APPEND   0x0008
 
 /* websrv.  Loopback, so nothing here touches the network. */
 #define WEBSRV_PORT   8080
@@ -102,17 +103,41 @@ klog(const char *s)
  * this a failure is just a number on the television. */
 static const char nl[2] = { 10, 0 };
 
-static char g_trace[1024];
-static unsigned long g_used;
+/* The log path. Fixed, and the first one that opened in the previous
+ * version was never reached, so the list of fallbacks is gone: a single
+ * path that either works or does not is easier to reason about. */
+static const char LOGPATH[] = "/data/homebrew/pcc-launch.log";
 
+static int g_first = 1;
+
+/* Appended on EVERY call, not buffered to the end.
+ *
+ * The previous version collected everything and wrote it once, just
+ * before returning from main. The app died somewhere before that and so
+ * left nothing at all - which looked exactly like "cannot write to
+ * /data", and was not. Three bytes on disk beat a perfect log that never
+ * gets written. */
 static void
 trace(const char *s)
 {
-    while (*s && g_used < sizeof g_trace - 1) {
-        g_trace[g_used++] = *s++;
-    }
-    g_trace[g_used] = 0;
+    unsigned long n = 0;
+    long fd;
+
     klog(s);
+
+    while (s[n]) {
+        n++;
+    }
+
+    fd = __syscall(SYS_open, (long)LOGPATH,
+                   g_first ? (O_WRONLY | O_CREAT | O_TRUNC)
+                           : (O_WRONLY | O_CREAT | O_APPEND),
+                   0777);
+    g_first = 0;
+    if (fd >= 0) {
+        __syscall(SYS_write, fd, (long)s, (long)n);
+        __syscall(SYS_close, fd);
+    }
 }
 
 static void
@@ -128,41 +153,16 @@ trace_num(long v)
         v = -v;
     }
     if (v == 0) {
-        buf[--i] = '0';
+        buf[--i] = 48;
     }
     while (v > 0 && i > 1) {
-        buf[--i] = (char)('0' + (v % 10));
+        buf[--i] = (char)(48 + (v % 10));
         v /= 10;
     }
     if (neg) {
-        buf[--i] = '-';
+        buf[--i] = 45;
     }
     trace(buf + i);
-}
-
-/* Written wherever it can be. The app sandbox may reach none of these, in
- * which case the absence of the file is itself the finding. */
-static void
-flush_trace(void)
-{
-    static const char *paths[] = {
-        "/data/homebrew/PCC/launch.log",
-        "/data/pcc/launch.log",
-        "/user/app/" "PPSA99777" "/launch.log",
-        "/data/launch-pcc.log",
-        0
-    };
-    int i;
-
-    for (i = 0; paths[i]; i++) {
-        long fd = __syscall(SYS_open, (long)paths[i],
-                            O_WRONLY | O_CREAT | O_TRUNC, 0777);
-        if (fd >= 0) {
-            __syscall(SYS_write, fd, (long)g_trace, (long)g_used);
-            __syscall(SYS_close, fd);
-            return;
-        }
-    }
 }
 
 /* Append src to dst and return the new end. Nothing here is long enough to
@@ -308,7 +308,10 @@ main(void)
 {
 
 
-    trace("pcclaunch start");
+    /* First statement in the program. If this line is absent from the
+     * log, the binary did not reach main and nothing after it matters. */
+    trace("--- pcclaunch reached main");
+    trace(nl);
     trace(nl);
     ask_websrv();
 
@@ -317,7 +320,8 @@ main(void)
      * the foreground app while the BigApp is still being set up. */
     nap_ms(1200);
 
-    flush_trace();
+    trace("exiting 0");
+    trace(nl);
 
     /* ALWAYS zero. A non-zero exit from a home-screen app is reported
      * to the user as an error dialog, which is worse than useless: what

@@ -37,6 +37,10 @@ CATEGORY_SYSTEM = 33554432
 
 TITLE_NAME = "PCC - Player Cloud Connect"
 
+# The digits of the title id, used for contentId. A homebrew title has no
+# real content id, but the system wants the shape: UP9000-<ID>_00-<16>.
+CONTENT_SUFFIX = "PLAYERCLOUDCONN0"
+
 
 def main(argv):
     args = list(argv[1:])
@@ -51,6 +55,12 @@ def main(argv):
 
     p = {
         "applicationCategoryType": CATEGORY_SYSTEM if system else CATEGORY_USER,
+        # Without this the tile shows a padlock: no applicationDrmType means
+        # the system assumes a licence is needed and cannot find one. The
+        # app on this console that does launch, PPSA99350, carries "free",
+        # and neither KEEP00001 nor the first PPSA99777 attempt did.
+        "applicationDrmType": "free",
+        "contentId": "UP9000-%s_00-%s" % (title_id, CONTENT_SUFFIX),
         "localizedParameters": {
             "defaultLanguage": "en-US",
             "en-US": {"titleName": TITLE_NAME},
