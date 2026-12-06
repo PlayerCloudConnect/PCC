@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
-H=http://192.168.1.50:8080
+# Override for another console: PS5_HOST=192.168.1.50 ./the-script.sh
+H=http://${PS5_HOST:-192.168.1.50}:8080
 echo "=== /data/homebrew (fresh) — look for PCC ==="
 curl -s -m 8 "$H/fs/data/homebrew/" | grep -oiE 'homebrew/[^"<]+' | grep -i pcc || echo "  no PCC under /data/homebrew"
 echo

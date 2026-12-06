@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Discover websrv's upload mechanism / API surface.
 set -uo pipefail
-H=http://192.168.1.50:8080
+# Override for another console: PS5_HOST=192.168.1.50 ./the-script.sh
+H=http://${PS5_HOST:-192.168.1.50}:8080
 
 echo "=== index.html referenced scripts ==="
 curl -s -m 8 "$H/index.html" | grep -oiE '(src|href)="[^"]+"' | head -40

@@ -14,7 +14,9 @@ ELF := pcc.elf
 
 # Distribution identity (also in sce_sys/param.json). TITLEID: 4 upper + 5 digits.
 TITLEID := KEEP00001
-VERSION := 1.5.1
+# Read from src/main.c, which is the one place the version is written.
+# It used to be a literal here and had drifted four minor versions behind.
+VERSION := $(shell sed -n 's/^#define PCC_VERSION "\(.*\)"/\1/p' src/main.c)
 
 # Homebrew tree where we installed SDL2 (from scripts/build-libs.sh).
 HB := $(PS5_PAYLOAD_SDK)/target/user/homebrew

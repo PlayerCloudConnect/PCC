@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
-H=http://192.168.1.50:8080
+# Override for another console: PS5_HOST=192.168.1.50 ./the-script.sh
+H=http://${PS5_HOST:-192.168.1.50}:8080
 echo "=== apiClient.js: how launchApp builds the request ==="
 curl -s -m 8 "$H/apiClient.js" | grep -niE 'launchApp|/hbldr|/launch|path=|encodeURI|fetch|async' | head -40
 echo
