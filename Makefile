@@ -79,6 +79,19 @@ CFLAGS += $(IHS_INC)
 # plus the chiaki engine + its deps. The whole static set is wrapped in a single
 # --start-group/--end-group so inter-archive symbol ordering can't break the link
 # (chiaki <-> curl <-> ssl <-> crypto have cross-references).
+# Which libkernel to link, and it differs by how PCC is launched.
+#
+# prospero-clang defaults to -lkernel_web: the BROWSER flavour, because
+# payloads are injected into web process contexts. That is right for the
+# websrv route and wrong for a home-screen app, which is not a web process
+# - the first native build asked for libkernel_web.sprx, died before main()
+# and showed CE-107750-0 with not one of PCC own notifications.
+#
+# Default stays the payload, which is the route that works today:
+#   make                        -> libkernel_web.sprx, for websrv
+#   make PS5_KERNEL=-lkernel    -> libkernel.sprx, for the native app
+# The wrapper drops its own default as soon as one is named here.
+PS5_KERNEL ?= -lkernel_web
 LIBS := -L$(HB)/lib \
         -Wl,--start-group \
         $(CHIAKI_ARCHIVES) $(CHIAKI_DEP_LIBS) $(FFMPEG_LIBS) \
@@ -86,7 +99,7 @@ LIBS := -L$(HB)/lib \
         $(HB)/lib/libSDL2_ttf.a $(HB)/lib/libfreetype.a $(HB)/lib/libSDL2.a \
         -lm \
         -lSceSystemService -lSceUserService -lScePad -lSceAudioOut \
-        -lSceVideoOut -lSceKeyboard -lSceImeDialog -lSceRandom \
+        -lSceVideoOut -lSceKeyboard -lSceImeDialog -lSceRandom $(PS5_KERNEL) \
         -Wl,--end-group
 
 # websrv homebrew package layout: /data/homebrew/PCC/{eboot.elf,sce_sys/icon0.png}
