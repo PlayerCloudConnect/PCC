@@ -45,7 +45,7 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.14.0"
+#define PCC_VERSION "1.15.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -442,8 +442,10 @@ static int stick_step(SDL_Joystick *pad, int axis, int *held, Uint32 *next_at)
 #define GRID_GAP  24
 #define GRID_X    ((PCC_SCR_W - (GRID_COLS * PCC_STORE_TILE_W \
                                  + (GRID_COLS - 1) * GRID_GAP)) / 2)
-#define GRID_Y    226
-#define GRID_PITCH (PCC_STORE_TILE_H + 44)
+#define GRID_Y    238
+#define GRID_PITCH (PCC_STORE_TILE_H + 48)
+/* How far the lit cabinet stands out past the poster on a focused tile. */
+#define GRID_LIT   10
 #define GRID_PER_PAGE (GRID_COLS * GRID_ROWS)
 
 /* Signing in runs to forty-odd lines, which is three screenfuls of a tile
@@ -831,6 +833,12 @@ int main(void)
     Uint32 rowSel = SDL_MapRGB(s->format, 0x1e, 0x88, 0xff);
     Uint32 accent = SDL_MapRGB(s->format, 0xc8, 0x1b, 0xd8);
     Uint32 white  = SDL_MapRGB(s->format, 0xff, 0xff, 0xff);
+    /* The rest of the arcade's palette, for the game library. */
+    Uint32 blueLit = SDL_MapRGB(s->format, 0x8c, 0xc4, 0xff);
+    Uint32 brass   = SDL_MapRGB(s->format, 0xd4, 0xa2, 0x4a);
+    Uint32 brassLo = SDL_MapRGB(s->format, 0x6b, 0x4f, 0x1d);
+    Uint32 plate   = SDL_MapRGB(s->format, 0x16, 0x13, 0x20);
+    Uint32 bevel   = SDL_MapRGB(s->format, 0x2b, 0x24, 0x40);
 
     /* Everything is laid out inside the tile now, not across the screen.
      * rowW is what makes that true: the list screens draw from x-208 to
@@ -1893,43 +1901,78 @@ int main(void)
                  * worker keeps what is on screen and evicts what is not. */
                 pcc_store_want_art(&xv.store, idx, xv.sel);
 
+                int focused = (idx == xv.sel);
+
+                /* Focus, in the rail's own language rather than a white box:
+                 * the cabinet behind the poster lights up. A blue surround,
+                 * a brighter strip along its top edge and a magenta tab down
+                 * its left - the same three marks draw the lit cell on the
+                 * home screen, so moving between the rail and the grid does
+                 * not change what "this one" looks like.
+                 *
+                 * It is drawn before the art, as a slightly larger rectangle
+                 * underneath it, which is why it needs no frame of its own. */
+                if (focused) {
+                    SDL_Rect lit = { tx - GRID_LIT, ty - GRID_LIT,
+                                     PCC_STORE_TILE_W + GRID_LIT * 2,
+                                     PCC_STORE_TILE_H + GRID_LIT * 2 };
+                    SDL_FillRect(s, &lit, rowSel);
+                    SDL_Rect top = { lit.x, lit.y, lit.w, 5 };
+                    SDL_FillRect(s, &top, blueLit);
+                    SDL_Rect tab = { lit.x - 10, lit.y, 10, lit.h };
+                    SDL_FillRect(s, &tab, accent);
+                }
+
                 SDL_Rect tile = { tx, ty, PCC_STORE_TILE_W, PCC_STORE_TILE_H };
                 SDL_Surface *art = pcc_store_art(&xv.store, idx);
                 if (art) {
                     SDL_Rect at = tile;
                     SDL_BlitSurface(art, NULL, s, &at);
                 } else {
-                    /* A plate while it loads, so the grid does not jump. */
-                    SDL_FillRect(s, &tile, rowOff);
+                    /* A blank cabinet while the art loads: the tile's own
+                     * panel colour with its own bevel and blue edge, so a
+                     * page that has not finished hydrating looks like part
+                     * of the room rather than a grey hole in it. */
+                    SDL_FillRect(s, &tile, plate);
+                    SDL_Rect bv = { tx, ty, PCC_STORE_TILE_W, 3 };
+                    SDL_FillRect(s, &bv, bevel);
+                    SDL_Rect ed = { tx, ty, 4, PCC_STORE_TILE_H };
+                    SDL_FillRect(s, &ed, rowSel);
                 }
 
-                /* Focus: a white frame and the accent bar, as the menu does. */
-                if (idx == xv.sel) {
-                    SDL_Rect tb = { tx, ty, PCC_STORE_TILE_W, 5 };
-                    SDL_Rect bb = { tx, ty + PCC_STORE_TILE_H - 5,
-                                    PCC_STORE_TILE_W, 5 };
-                    SDL_Rect lb = { tx, ty, 5, PCC_STORE_TILE_H };
-                    SDL_Rect rb = { tx + PCC_STORE_TILE_W - 5, ty, 5,
-                                    PCC_STORE_TILE_H };
-                    SDL_FillRect(s, &tb, white);
-                    SDL_FillRect(s, &bb, white);
-                    SDL_FillRect(s, &lb, white);
-                    SDL_FillRect(s, &rb, white);
-                }
-
-                /* A bar along the bottom marks what this account can play.
-                 * Everything else is browsable but not startable, which is
-                 * what the catalogue is: all of xCloud, not a library. */
+                /* What this account can actually start. Brass, not magenta:
+                 * magenta is what focus is made of three lines above, and
+                 * brass is already the trim this whole interface uses for
+                 * "this one is yours" - the credit rail and the control
+                 * panel are both edged in it. It sits below the poster
+                 * rather than across it: a marker that covers the bottom
+                 * tenth of the artwork is a marker that spoils what it is
+                 * marking, and in the gap it reads as the shelf edge the
+                 * poster is standing on.
+                 *
+                 * Everything without it is browsable but not startable,
+                 * which is what the catalogue is: all of xCloud, not a
+                 * library. */
                 if (xv.store.t[idx].playable) {
-                    SDL_Rect mark = { tx, ty + PCC_STORE_TILE_H - 14,
-                                      PCC_STORE_TILE_W, 14 };
-                    SDL_FillRect(s, &mark, accent);
+                    SDL_Rect mark = { tx, ty + PCC_STORE_TILE_H + GRID_LIT + 4,
+                                      PCC_STORE_TILE_W, 8 };
+                    SDL_FillRect(s, &mark, brass);
+                    SDL_Rect hi = { mark.x, mark.y, mark.w, 2 };
+                    SDL_FillRect(s, &hi, brassLo);
                 }
 
-                if (fSmall) {
-                    /* The name under the tile, cut to fit rather than
-                     * overflowing into its neighbour - and rendered only
-                     * when it changes. */
+                /* The name goes inside the blank cabinet, not under every
+                 * tile. Two rows of posters and two rows of captions do not
+                 * both fit in the tile, and a caption under a poster that
+                 * already has its title printed on it says nothing twice -
+                 * while the focused game's full name is on the control panel
+                 * anyway. On a page whose art has not arrived yet, though,
+                 * ten unlabelled plates tell you nothing at all, so that is
+                 * where the name is worth its room.
+                 *
+                 * Clipped to the plate, because a title is wider than a
+                 * poster and would otherwise run into its neighbour. */
+                if (fSmall && !art) {
                     char label[40];
                     const char *name = xv.store.t[idx].name[0]
                                            ? xv.store.t[idx].name
@@ -1945,13 +1988,45 @@ int main(void)
                         snprintf(xv.tile_tx_name[cell],
                                  sizeof xv.tile_tx_name[cell], "%s", label);
                     }
-                    pcc_ui_blit(s, xv.tile_tx[cell], tx,
-                                ty + PCC_STORE_TILE_H + 8);
+                    if (xv.tile_tx[cell]) {
+                        SDL_SetSurfaceAlphaMod(xv.tile_tx[cell],
+                                               focused ? 230 : 150);
+                        SDL_Rect keep;
+                        SDL_GetClipRect(s, &keep);
+                        SDL_Rect in = { tx + 14, ty + 18,
+                                        PCC_STORE_TILE_W - 24,
+                                        PCC_STORE_TILE_H - 36 };
+                        SDL_SetClipRect(s, &in);
+                        pcc_ui_blit(s, xv.tile_tx[cell], in.x, in.y);
+                        SDL_SetClipRect(s, &keep);
+                    }
                 }
             }
 
             /* The focused game's full name, and whatever the last action
              * said, along the bottom. */
+            /* Where this page sits in the catalogue, on the inner edge of
+             * the tile. Three thousand titles is six hundred rows, and "row
+             * 41/600" in the header says the number without saying how far
+             * along that is. */
+            if (rows > GRID_ROWS) {
+                int tracky = GRID_Y - GRID_LIT;
+                int trackh = GRID_PITCH + PCC_STORE_TILE_H + GRID_LIT * 2;
+                int bx = PCC_TILE_X + PCC_TILE_W - PCC_TILE_PAD - 6;
+                SDL_Rect track = { bx, tracky, 6, trackh };
+                SDL_FillRect(s, &track, brassLo);
+                int thumbh = trackh * GRID_ROWS / rows;
+                if (thumbh < 24) {
+                    thumbh = 24;
+                }
+                int span = rows - GRID_ROWS;
+                int thumby = tracky + (trackh - thumbh)
+                                      * (span ? xv.top_row : 0)
+                                      / (span ? span : 1);
+                SDL_Rect thumb = { bx, thumby, 6, thumbh };
+                SDL_FillRect(s, &thumb, brass);
+            }
+
             if (n > 0 && xv.sel < n) {
                 snprintf(legend[1], sizeof legend[1], "%s",
                          xv.store.t[xv.sel].name[0]
