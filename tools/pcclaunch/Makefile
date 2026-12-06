@@ -40,6 +40,9 @@ eboot.o: eboot.c
 
 eboot.elf: eboot.o
 	$(LD) --static -T eboot.x -o $@ $^
+# FreeBSD OS ABI 9, ABI version 2. The loader reads e_ident first and
+# rejected this stub on those two bytes alone. See the script.
+	python3 ../../scripts/set-sce-abi.py $@
 
 $(OUT)/eboot.bin: eboot.elf
 	mkdir -p $(OUT)

@@ -65,6 +65,10 @@ AUTH_INFO = (
     "00 00 00 00")
 
 ET_SCE_EXEC_ASLR = 0xFE10
+# e_ident offsets and the values the PS5 loader requires there.
+EI_OSABI = 7
+ELFOSABI_FREEBSD = 9
+SCE_ABIVERSION = 2
 NUL = bytes([0])
 
 # Everything PCC reads at runtime, relative to its own folder.
@@ -109,13 +113,26 @@ def param_json(ver):
 
 
 def retype_elf(src, dst):
-    """Copy the ELF and mark it ET_SCE_EXEC_ASLR, Sony's name for a PIE."""
+    """Mark the ELF the three ways the loader wants: ABI, ABI version, type.
+
+    e_type alone was done first and was not enough. e_ident[EI_OSABI] and
+    [EI_ABIVERSION] have to say FreeBSD 9 / 2 as well - both native apps on
+    this console do, and both of PCC's rejected builds said SYSV 0 / 0. The
+    loader reads e_ident before e_type, so those two bytes reject a binary
+    before anything else is looked at.
+    """
     shutil.copyfile(src, dst)
     with io.open(dst, "r+b") as f:
+        f.seek(EI_OSABI)
+        abi = bytearray(f.read(2))
+        f.seek(EI_OSABI)
+        f.write(bytes([ELFOSABI_FREEBSD, SCE_ABIVERSION]))
         f.seek(16)
         old, = struct.unpack("<H", f.read(2))
         f.seek(16)
         f.write(struct.pack("<H", ET_SCE_EXEC_ASLR))
+    print("EI_OSABI %d -> %d, EI_ABIVERSION %d -> %d"
+          % (abi[0], ELFOSABI_FREEBSD, abi[1], SCE_ABIVERSION))
     return old
 
 
