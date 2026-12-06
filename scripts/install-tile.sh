@@ -24,7 +24,7 @@ FTP="ftp://${PS5_HOST}:2121"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LAUNCH="$HERE/tools/pcclaunch"
-INSTALL="$HERE/tools/pccinstall"
+INSTALL="$HERE/tools/pccstage"   # was tools/pccinstall, renamed
 
 say() { printf '\n== %s\n' "$*"; }
 

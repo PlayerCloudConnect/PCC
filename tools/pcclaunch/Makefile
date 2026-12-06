@@ -21,6 +21,9 @@ OUT      := $(TITLEID)
 
 # Freestanding: no libc, own _start, raw syscalls. eboot.x is the SDK's.
 CFLAGS := -Wall -Werror -g
+# The payload the tile launches, derived from TITLEID so the stub and the
+# folder it asks websrv for can never disagree again.
+CFLAGS += -DPCC_PAYLOAD_PATH=\"/data/homebrew/$(TITLEID)/pcc.elf\"
 
 # Straight from $(PS5_PAYLOAD_SDK)/samples/install_app - these are what make
 # the binary acceptable to the loader, and they are not ours to invent.

@@ -52,7 +52,16 @@
 
 /* websrv.  Loopback, so nothing here touches the network. */
 #define WEBSRV_PORT   8080
-#define PAYLOAD_PATH  "/data/homebrew/PCC/pcc.elf"
+/* Which payload to ask for. Passed in by the Makefile from TITLEID,
+ * because it drifted once and cost a launch: this said
+ * /data/homebrew/PCC/pcc.elf while the folder on the console had been
+ * renamed to PPSA99777, so the stub loaded, asked websrv for a path
+ * that returned 404, and looked exactly like a stub that does not work.
+ * One name, one place. */
+#ifndef PCC_PAYLOAD_PATH
+#define PCC_PAYLOAD_PATH  "/data/homebrew/PPSA99777/pcc.elf"
+#endif
+#define PAYLOAD_PATH  PCC_PAYLOAD_PATH
 
 typedef unsigned char      u8;
 typedef unsigned short     u16;
