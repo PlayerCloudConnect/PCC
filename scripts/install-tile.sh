@@ -70,4 +70,28 @@ say "system param.json -> /system_ex/app/$TITLEID/sce_sys/param.json"
 curl -sS -T "$LAUNCH/$TITLEID/param.json.system" \
      "$FTP/system_ex/app/$TITLEID/sce_sys/param.json"
 
+# Read back through websrv, NOT through FTP.
+#
+# This is not belt and braces, it is the lesson of an afternoon: the FTP
+# server on 2121 serves stale content. It reported this very eboot.bin as a
+# 49192-byte file that no build here has ever produced, with a stable sha256,
+# while websrv showed the correct 5632 bytes at the same path in the same
+# minute. An upload would report success and FTP would keep returning the old
+# bytes. A whole wrong diagnosis came out of believing it.
+#
+# So: write with FTP, because websrv's /fs is read-only. Verify with websrv,
+# because FTP cannot be trusted to tell you what is there.
+say "verifying through websrv"
+WEB="http://${PS5_HOST}:8080/fs"
+want=$(stat -c%s "$LAUNCH/$TITLEID/eboot.bin")
+got=$(curl -s -o /dev/null -w '%{size_download}'       "$WEB/system_ex/app/$TITLEID/eboot.bin")
+if [ "$want" = "$got" ]; then
+    printf '   eboot.bin %s bytes, matches the local build
+' "$got"
+else
+    printf '   MISMATCH: local %s bytes, console %s bytes
+' "$want" "$got"
+    exit 1
+fi
+
 say "done - the tile should be on the home screen"
