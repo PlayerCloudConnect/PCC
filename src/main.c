@@ -45,7 +45,7 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.13.0"
+#define PCC_VERSION "1.14.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -483,6 +483,17 @@ typedef struct XboxView {
     char  store_status[160];
     int   sel;            /* which tile has focus */
     int   top_row;        /* first row drawn */
+
+    /* The names under the tiles, kept between frames. Rendering them each
+     * frame was ten TTF rasterisations, ten surface allocations and ten
+     * frees, sixty times a second, for text that only changes when the page
+     * turns or a name arrives from the catalogue worker - and it was enough
+     * on its own to hold the grid at half the frame rate. Keyed on both the
+     * catalogue index and the name, because the names hydrate lazily and a
+     * tile that said "..." has to notice when its real one lands. */
+    SDL_Surface *tile_tx[GRID_PER_PAGE];
+    int   tile_tx_idx[GRID_PER_PAGE];
+    char  tile_tx_name[GRID_PER_PAGE][40];
 } XboxView;
 
 static void xbox_progress(void *user, XcStage stage, const char *code,
@@ -887,6 +898,9 @@ int main(void)
     static XboxView xv;
     memset(&xv, 0, sizeof xv);
     xv.result = -1;
+    for (int i = 0; i < GRID_PER_PAGE; i++) {
+        xv.tile_tx_idx[i] = -1;
+    }
     xv.mu = SDL_CreateMutex();
     xv.stored = xc_auth_have_stored();
     pcc_store_init(&xv.store);
@@ -1914,17 +1928,25 @@ int main(void)
 
                 if (fSmall) {
                     /* The name under the tile, cut to fit rather than
-                     * overflowing into its neighbour. */
+                     * overflowing into its neighbour - and rendered only
+                     * when it changes. */
                     char label[40];
                     const char *name = xv.store.t[idx].name[0]
                                            ? xv.store.t[idx].name
                                            : "...";
                     snprintf(label, sizeof label, "%.34s", name);
-                    SDL_Surface *l = pcc_ui_render(fSmall, label);
-                    if (l) {
-                        pcc_ui_blit(s, l, tx, ty + PCC_STORE_TILE_H + 8);
-                        SDL_FreeSurface(l);
+                    if (xv.tile_tx_idx[cell] != idx
+                        || strcmp(xv.tile_tx_name[cell], label) != 0) {
+                        if (xv.tile_tx[cell]) {
+                            SDL_FreeSurface(xv.tile_tx[cell]);
+                        }
+                        xv.tile_tx[cell] = pcc_ui_render(fSmall, label);
+                        xv.tile_tx_idx[cell] = idx;
+                        snprintf(xv.tile_tx_name[cell],
+                                 sizeof xv.tile_tx_name[cell], "%s", label);
                     }
+                    pcc_ui_blit(s, xv.tile_tx[cell], tx,
+                                ty + PCC_STORE_TILE_H + 8);
                 }
             }
 
@@ -2012,6 +2034,7 @@ int main(void)
     free_surfaces(sv.rows, PCC_STEAM_MAX_HOSTS);
     if (sv.result) SDL_FreeSurface(sv.result);
     if (sv.started) pcc_steam_fini(&sv.st);
+    free_surfaces(xv.tile_tx, GRID_PER_PAGE);
     if (legendTx[0]) SDL_FreeSurface(legendTx[0]);
     if (legendTx[1]) SDL_FreeSurface(legendTx[1]);
     pcc_ui_set_backdrop(NULL);
