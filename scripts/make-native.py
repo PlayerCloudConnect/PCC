@@ -153,9 +153,15 @@ def main():
     ver = version()
     out = os.path.join(ROOT, "dist", TITLE_ID)
 
-    elf = os.path.join(ROOT, "pcc.elf")
+    # The NATIVE build, which is a different link from the payload: see
+    # toolchain/native.x. pcc.elf is the payload and is not a candidate -
+    # it has four segments and no PT_SCE_PROCPARAM, and three launches
+    # proved the loader will not take it.
+    elf = os.path.join(ROOT, "pcc-native.elf")
     if not os.path.isfile(elf):
-        sys.exit("ERROR: pcc.elf missing - run `make` first")
+        sys.exit("ERROR: pcc-native.elf missing - build it with" + '\\n' +
+                 "  make ELF=pcc-native.elf PS5_KERNEL=-lkernel "
+                 "PS5_LDSCRIPT=toolchain/native.x")
 
     libc = os.path.join(ROOT, "assets", "sce_module", "libc.prx")
     if not os.path.isfile(libc):

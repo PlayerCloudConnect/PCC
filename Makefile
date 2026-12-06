@@ -10,7 +10,9 @@ else
     $(error PS5_PAYLOAD_SDK is undefined)
 endif
 
-ELF := pcc.elf
+# Overridable so the native app can be linked alongside the payload
+# without either overwriting the other's binary.
+ELF ?= pcc.elf
 
 # Distribution identity (also in sce_sys/param.json). TITLEID: 4 upper + 5 digits.
 # PPSA99777, self-reserved: homebrew title IDs are first come, first served,
@@ -92,6 +94,20 @@ CFLAGS += $(IHS_INC)
 #   make PS5_KERNEL=-lkernel    -> libkernel.sprx, for the native app
 # The wrapper drops its own default as soon as one is named here.
 PS5_KERNEL ?= -lkernel_web
+
+# Which linker script, and it is the difference between a payload and an app.
+# prospero-lld forces the SDK's four-segment payload script unless it sees a
+# bare -T; toolchain/native.x is empty, so passing it hands the layout back to
+# ld.lld, which emits the fourteen segments every native app on this console
+# has - PT_SCE_PROCPARAM among them. See toolchain/native.x.
+#
+#   make                                     -> payload, for websrv
+#   make ELF=pcc-native.elf PS5_KERNEL=-lkernel PS5_LDSCRIPT=toolchain/native.x
+#                                            -> the home-screen app
+PS5_LDSCRIPT ?=
+ifneq ($(PS5_LDSCRIPT),)
+PS5_LDFLAGS := -Wl,-T,$(PS5_LDSCRIPT)
+endif
 LIBS := -L$(HB)/lib \
         -Wl,--start-group \
         $(CHIAKI_ARCHIVES) $(CHIAKI_DEP_LIBS) $(FFMPEG_LIBS) \
@@ -159,7 +175,7 @@ $(BUILD):
 # references resolve whatever the order.
 $(ELF): $(OBJS) $(CXXOBJS) $(FFDEC_OBJ) $(QR_OBJ) $(RTC_ARCHIVES)
 	$(CXX) $(CFLAGS) -o $@ $(OBJS) $(CXXOBJS) $(FFDEC_OBJ) $(QR_OBJ) \
-	    -Wl,--start-group $(RTC_ARCHIVES) -Wl,--end-group $(LIBS)
+	    -Wl,--start-group $(RTC_ARCHIVES) -Wl,--end-group $(PS5_LDFLAGS) $(LIBS)
 
 # A distributable archive: the PCC folder at the top, so extracting it into
 # /data/homebrew puts everything where websrv looks. websrv documents no
