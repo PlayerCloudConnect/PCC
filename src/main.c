@@ -203,7 +203,7 @@ static const char *HELP_TEXT[] = {
     "      https://ca.account.sony.com/api/v1/ssocookie",
     "",
     "It answers {\"npsso\":\"...\"}.  Type that into Settings, or save the whole",
-    "response to /data/homebrew/PCC/npsso.txt on this console - PCC reads it on",
+    "response to " PCC_DIR "/npsso.txt on this console - PCC reads it on",
     "the next launch, copies it into settings.cfg and deletes the file. Tokens",
     "lapse after roughly two months; redo it when cloud streaming stops working.",
     "Treat it like a password: it can act as your account until it expires.",
@@ -1000,6 +1000,19 @@ int main(void)
     SteamView sv;
     memset(&sv, 0, sizeof sv);
 
+    /* Hold Circle to leave PCC.
+     *
+     * Circle used to quit the moment it went down on the home screen, which
+     * is one stray press away from closing the app - and it is also "back"
+     * everywhere else, so the two meanings sat on the same tap. A hold
+     * separates them: tap still backs out of a screen, and only a deliberate
+     * three seconds exits. PCC_QUIT_HOLD_MS is long for the same reason the
+     * stream exit combos are awkward, and the bar drawn at the end of the
+     * frame is what stops a three-second wait feeling like a dead button. */
+#define PCC_QUIT_HOLD_MS 3000u
+    Uint32 circle_since = 0;
+    Uint32 circle_held  = 0;
+
     while (running) {
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
@@ -1068,9 +1081,11 @@ int main(void)
                     } else if (sel == NITEMS - 1) {
                         running = 0;
                     }
-                } else if (b == BTN_CIRCLE) {
-                    running = 0;
                 }
+                /* Circle does NOT quit here any more - holding it does, which
+                 * is measured per frame below. A tap on the home screen now
+                 * means nothing, deliberately: there is an Exit item on the
+                 * rail for anyone who wants to pick it. */
                 continue;
             }
 
@@ -1553,6 +1568,25 @@ int main(void)
             break;
         }
 
+        /* How long Circle has been down, polled rather than taken from events:
+         * a held button generates one JOYBUTTONDOWN and then nothing, so there
+         * is no event that means "still held". Streams run inside their own
+         * loops with their own exit combo, so this only ever measures time
+         * spent in PCC's own screens. */
+        if (pad && SDL_JoystickGetButton(pad, BTN_CIRCLE)) {
+            if (circle_since == 0) {
+                circle_since = SDL_GetTicks();
+            }
+            circle_held = SDL_GetTicks() - circle_since;
+            if (circle_held >= PCC_QUIT_HOLD_MS) {
+                running = 0;
+                break;
+            }
+        } else {
+            circle_since = 0;
+            circle_held = 0;
+        }
+
         /* The stream and the entry screens draw through their own fetch of the
          * window surface; refresh ours each frame so it can't go stale. */
         s = SDL_GetWindowSurface(win);
@@ -1578,6 +1612,12 @@ int main(void)
         }
 
         legend[0][0] = legend[1][0] = '\0';
+        if (view == VIEW_MENU) {
+            /* The hold is not discoverable from a progress bar nobody has
+             * started, so the panel says it outright. */
+            snprintf(legend[0], sizeof legend[0],
+                     PCC_B_CROSS ": open    hold " PCC_B_CIRCLE " 3s: exit PCC");
+        }
         if (have_home && view != VIEW_MENU) {
             SDL_SetClipRect(s, &inner);
         }
@@ -2145,6 +2185,27 @@ int main(void)
                                 i ? PCC_STRIP_L2 : PCC_STRIP_L1);
                 }
             }
+        }
+
+        /* The hold, as a bar filling along the control panel. Drawn after
+         * everything else so no screen can cover it, and with FillRect only -
+         * no font, no surface, nothing to allocate on a path that runs every
+         * frame. It starts after a short grace period so an ordinary "back"
+         * tap never flashes it. */
+        if (circle_held > 250) {
+            double frac = (double)circle_held / (double)PCC_QUIT_HOLD_MS;
+            if (frac > 1.0) {
+                frac = 1.0;
+            }
+            SDL_Rect track;
+            track.x = PCC_TILE_X;
+            track.y = PCC_STRIP_Y + PCC_STRIP_H - 10;
+            track.w = PCC_TILE_W;
+            track.h = 6;
+            SDL_FillRect(s, &track, SDL_MapRGB(s->format, 28, 32, 48));
+            SDL_Rect fill = track;
+            fill.w = (int)(PCC_TILE_W * frac);
+            SDL_FillRect(s, &fill, SDL_MapRGB(s->format, 200, 27, 216));
         }
 
         SDL_UpdateWindowSurface(win);

@@ -73,6 +73,13 @@ CFLAGS := -Wall -Werror -g -Ithird_party/qrcodegen -Ithird_party/stb -DPCC_DIR=\
 # that clang does not know, and -Werror would reject it. Everything else stays
 # strict.
 CFLAGS += -Wno-unknown-pragmas
+# Header dependencies. Without these a header change recompiles nothing, and
+# the build quietly keeps stale objects: editing PCC_DIR in pcc_xbox.h left
+# the old /data/homebrew/PCC paths in pcc_xbox.o and shipped a binary that
+# still looked for a folder that no longer exists. -MMD writes a .d per object
+# naming every header it read; -MP adds phony targets so a DELETED header does
+# not break the build with "no rule to make target".
+CFLAGS += -MMD -MP
 CFLAGS += -I$(HB)/include -I$(HB)/include/SDL2 -D_REENTRANT -D_THREAD_SAFE
 CFLAGS += $(CHIAKI_INC) -DPCC_ENABLE_CHIAKI
 CFLAGS += $(IHS_INC)
@@ -187,6 +194,10 @@ release: package
 clean:
 	rm -f $(ELF)
 	rm -rf dist $(BUILD)
+
+# The generated .d files, pulled in if they exist. Wildcard rather than a
+# computed list so a half-built tree cannot stop make from running.
+-include $(wildcard $(BUILD)/*.d)
 
 # Assemble the websrv homebrew folder (this is what graphical PCC launches from).
 # We keep the ELF named pcc.elf; homebrew.js points websrv at it (no eboot.elf).

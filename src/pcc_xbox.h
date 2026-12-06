@@ -20,13 +20,20 @@
 
 #include <json-c/json.h>
 
+/* For PCC_DIR. Both paths below used to name /data/homebrew/PCC outright, and
+ * when the install folder was renamed to the title id they went on pointing at
+ * a folder that no longer exists: Xbox Cloud reported "ca-bundle.crt is
+ * missing from this install" while the file sat correctly in the new one. One
+ * name, one place. */
+#include "pcc_settings.h"
+
 /* The trust anchors PCC ships: a console has no certificate store, so without
  * this every HTTPS call fails verification. */
-#define XC_CA_BUNDLE "/data/homebrew/PCC/ca-bundle.crt"
+#define XC_CA_BUNDLE PCC_DIR "/ca-bundle.crt"
 
 /* Where the refresh token is kept, so a sign-in survives into the next run.
  * One credential file, 0600, never printed, never committed. */
-#define XC_TOKEN_STORE "/data/homebrew/PCC/xbox.dat"
+#define XC_TOKEN_STORE PCC_DIR "/xbox.dat"
 
 /* A public OAuth v2 client of play.xbox.com: no Azure registration involved. */
 #define XC_MSA_CLIENT_ID "1f907974-e22b-4810-a9de-d9647380c97e"

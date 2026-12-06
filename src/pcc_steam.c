@@ -13,6 +13,7 @@
 
 #include <ihslib/hid/sdl.h>
 
+#include "pcc_diag.h"
 #include "pcc_video.h"
 #include "pcc_ui.h"
 
@@ -518,6 +519,8 @@ static int video_start(IHS_Session *session, const IHS_StreamVideoConfig *config
     }
     c->dec_ready = 1;
     c->owner->video_started = 1;
+    pcc_diag("steam", "video_start %ux%u codec=%d", config->width,
+             config->height, (int)config->codec);
     return 0;
 }
 
@@ -564,6 +567,8 @@ static int audio_start(IHS_Session *session, const IHS_StreamAudioConfig *config
     /* Recorded whatever happens next: that the host started an audio stream at
      * all is worth knowing separately from whether we could play it. */
     c->owner->audio_started = 1;
+    pcc_diag("steam", "audio_start codec=%d channels=%u rate=%u",
+             (int)config->codec, config->channels, config->frequency);
 
     /* A codec we cannot play is not worth losing the picture over: say so and
       * run the stream silently. audio_submit drops frames while opus is NULL. */
@@ -803,6 +808,16 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
                  st->media_note[0] ? " - " : "", st->media_note);
         return -1;
     }
+    /* The three faults below wear the same face on the TV - "no video or
+     * audio" - and which one it is decides whether to look at the network,
+     * the host's encoder or our decoder. Written to disk so it can be read
+     * off the console over websrv instead of relayed from the sofa. */
+    pcc_diag("steam", "stream ended: video_started=%d audio_started=%d "
+             "submitted=%ld presented=%ld media=%s",
+             st->video_started, st->audio_started,
+             (long)ctx.submitted, (long)presented,
+             st->media_note[0] ? st->media_note : "(none negotiated)");
+
     if (presented == 0) {
         /* Three different faults wear the same face, and telling them apart
          * is the difference between looking at the network, the host's
