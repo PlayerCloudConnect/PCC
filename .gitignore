@@ -40,3 +40,7 @@ npsso.txt
 # the Xbox refresh token, kept so a sign-in survives into the next run
 xbox.dat
 steam.dat
+
+# Stamp files that make a changed TITLEID invalidate the objects it is
+# compiled into (tools/pccstage, tools/pcclaunch).
+.titleid

@@ -35,7 +35,7 @@ AUTHINFO := 00 00 00 00 00 00 00 00 00 00 00 00 00 1C 00 40 00 FF 00 00 00 00   
 
 all: $(OUT)/eboot.bin $(OUT)/sce_sys/icon0.png
 
-eboot.o: eboot.c
+eboot.o: eboot.c .titleid
 	$(CC) -c $(CFLAGS) -o $@ $<
 
 eboot.elf: eboot.o
@@ -54,6 +54,17 @@ $(OUT)/sce_sys/icon0.png: ../../assets/icon0.png
 	cp $< $@
 
 clean:
-	rm -rf *.o *.elf $(OUT)
+	rm -rf *.o *.elf .titleid $(OUT)
 
 .PHONY: all clean
+
+# The title id is a COMPILE-TIME value (-DTITLE_ID / -DPCC_PAYLOAD_PATH), so a
+# changed TITLEID has to invalidate the objects. Without this, `make
+# TITLEID=other` relinks nothing and the binary silently installs the title it
+# was last built for - which is how a probe install wrote PCC's own tile.
+.titleid: FORCE
+	@printf '%s' '$(TITLEID)' | cmp -s - $@ || printf '%s' '$(TITLEID)' > $@
+
+FORCE:
+
+.PHONY: FORCE
