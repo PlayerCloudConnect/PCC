@@ -62,8 +62,20 @@ typedef struct PccHomeItem {
     PccHomeState dot;
 } PccHomeItem;
 
+/* Which room is behind the tile. The game library gets its own, because a
+ * wall of box art in an arcade reads as a different place from the rail -
+ * and because browsing a catalogue of streamed games is not an arcade, it is
+ * a room with screens in it. A missing second room just leaves the arcade. */
+typedef enum PccHomeRoom {
+    PCC_ROOM_ARCADE = 0,
+    PCC_ROOM_GAMES,
+    PCC_ROOM_COUNT
+} PccHomeRoom;
+
 typedef struct PccHome {
     SDL_Surface *plate;                     /* the composited static layer */
+    SDL_Surface *plate_games;               /* the game library's room, or NULL */
+    int room;                               /* PccHomeRoom */
     SDL_Surface *icon[PCC_HOME_ITEMS];      /* rail size, ivory */
     SDL_Surface *icon_big[PCC_HOME_ITEMS];  /* marquee size */
     SDL_Surface *icon_lit[PCC_HOME_ITEMS];  /* rail size, dark ink for the lit cell */
@@ -94,6 +106,10 @@ typedef struct PccHome {
  * the difference between 30 and 60. */
 int  pcc_home_init(PccHome *h, SDL_Surface *screen);
 void pcc_home_fini(PccHome *h);
+
+/* Which room the next frame draws. Ignored if that room's artwork is not
+ * installed, so this is always safe to call. */
+void pcc_home_set_room(PccHome *h, int room);
 
 /* Draws the whole screen. `extra` is an optional line along the bottom of the
  * marquee, for whatever the selected item wants to add. */

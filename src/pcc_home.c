@@ -9,6 +9,7 @@
 #include "pcc_ui.h"
 
 #define BG_PATH  PCC_DIR "/home-bg.jpg"
+#define BG_GAMES PCC_DIR "/games-bg.jpg"
 #define ICON_DIR PCC_DIR "/icons"
 
 /* The palette. Keep Gaming's blue and magenta are the neon; brass is the
@@ -101,10 +102,9 @@ static SDL_Surface *recolour(SDL_Surface *src, Uint8 r, Uint8 g, Uint8 b)
     return out;
 }
 
-/* Everything that never changes, drawn once. */
-static void build_plate(PccHome *h)
+/* Everything that never changes, drawn once per room. */
+static void build_plate(PccHome *h, SDL_Surface *p)
 {
-    SDL_Surface *p = h->plate;
 
     /* No header bar. A slab of colour across the top fought the room, and
      * the ceiling in the photograph is the best part of it. The branding
@@ -190,7 +190,22 @@ int pcc_home_init(PccHome *h, SDL_Surface *screen)
         }
     }
 
-    build_plate(h);
+    build_plate(h, h->plate);
+
+    /* The game library's room, if it is installed. Optional: without it the
+     * library opens over the arcade, which is what it did before. */
+    h->plate_games = pcc_img_load(BG_GAMES, PCC_SCR_W, PCC_SCR_H);
+    if (h->plate_games) {
+        if (screen && screen->format) {
+            SDL_Surface *m = SDL_ConvertSurface(h->plate_games, screen->format, 0);
+            if (m) {
+                SDL_FreeSurface(h->plate_games);
+                h->plate_games = m;
+            }
+        }
+        build_plate(h, h->plate_games);
+    }
+
     h->ok = 1;
     return 0;
 }
@@ -198,6 +213,7 @@ int pcc_home_init(PccHome *h, SDL_Surface *screen)
 void pcc_home_fini(PccHome *h)
 {
     if (h->plate) SDL_FreeSurface(h->plate);
+    if (h->plate_games) SDL_FreeSurface(h->plate_games);
     for (int i = 0; i < PCC_HOME_ITEMS; i++) {
         if (h->icon[i]) SDL_FreeSurface(h->icon[i]);
         if (h->icon_big[i]) SDL_FreeSurface(h->icon_big[i]);
@@ -211,6 +227,18 @@ void pcc_home_fini(PccHome *h)
     if (h->tx_engine) SDL_FreeSurface(h->tx_engine);
     if (h->tx_fps) SDL_FreeSurface(h->tx_fps);
     memset(h, 0, sizeof *h);
+}
+
+void pcc_home_set_room(PccHome *h, int room)
+{
+    h->room = (room == PCC_ROOM_GAMES && h->plate_games) ? PCC_ROOM_GAMES
+                                                         : PCC_ROOM_ARCADE;
+}
+
+static SDL_Surface *room_plate(PccHome *h)
+{
+    return (h->room == PCC_ROOM_GAMES && h->plate_games) ? h->plate_games
+                                                         : h->plate;
 }
 
 static void dot_colour(SDL_Surface *s, PccHomeState st, Uint32 *out, int *show)
@@ -278,7 +306,7 @@ void pcc_home_chrome(PccHome *h, SDL_Surface *s, int sel, TTF_Font *small_font)
     if (sel < 0 || sel >= PCC_HOME_ITEMS) {
         sel = 0;
     }
-    SDL_BlitSurface(h->plate, NULL, s, NULL);
+    SDL_BlitSurface(room_plate(h), NULL, s, NULL);
     draw_lit_cell(h, s, sel);
     top_band(h, s, small_font);
 }

@@ -177,6 +177,13 @@ package: $(ELF)
 # to the plain menu rather than drawing a blank screen, but they are
 # part of the app and belong in the package.
 	cp assets/home-bg.jpg $(DIST)/home-bg.jpg
+# The game library's room is optional: without it the library opens over
+# the arcade, so a missing file is not a broken install.
+	-cp assets/games-bg.jpg $(DIST)/games-bg.jpg 2>/dev/null || true
+# The launch intro, as a numbered JPEG sequence: PCC links libavcodec for
+# the stream decoders but not libavformat, so there is nothing in the
+# binary that could open a video file. Optional, like the second room.
+	-mkdir -p $(DIST)/intro && cp assets/intro/*.jpg $(DIST)/intro/ 2>/dev/null || true
 	mkdir -p $(DIST)/icons
 	cp assets/icons/*.png $(DIST)/icons/
 	cp LICENSE $(DIST)/LICENSE

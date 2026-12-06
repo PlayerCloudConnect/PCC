@@ -34,6 +34,7 @@
 #include "pcc_secret.h"
 #include "pcc_settings.h"
 #include "pcc_home.h"
+#include "pcc_intro.h"
 #include "pcc_hosts.h"
 #include "pcc_caps.h"
 #include "pcc_cloud.h"
@@ -44,7 +45,7 @@
 #include "pcc_xbox.h"
 #include "pcc_xcloud.h"
 
-#define PCC_VERSION "1.12.0"
+#define PCC_VERSION "1.13.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
@@ -735,6 +736,11 @@ int main(void)
         SDL_Quit();
         return 1;
     }
+
+    /* The intro, before anything else is loaded: it covers the second or
+      * two that the artwork, the fonts and the credential store take, and
+      * any button skips it. */
+    pcc_intro_play(win);
 
     SDL_Surface *s = SDL_GetWindowSurface(win);
     if (!s) {
@@ -1468,6 +1474,11 @@ int main(void)
          * blue/magenta bars when it is not, which is the fallback for an
          * install whose artwork is missing - so one call covers both, and the
          * busy and entry screens get the same treatment for free. */
+        /* The library gets its own room; everything else is the arcade. */
+        if (have_home) {
+            pcc_home_set_room(&home, view == VIEW_GAMES ? PCC_ROOM_GAMES
+                                                        : PCC_ROOM_ARCADE);
+        }
         if (view == VIEW_MENU && have_home) {
             /* pcc_home_draw paints the whole frame below. */
         } else {
