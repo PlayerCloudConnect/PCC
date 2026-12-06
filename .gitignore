@@ -29,6 +29,8 @@ Thumbs.db
 
 # build artefacts from the probe tools
 tools/*/*.elf
+# the fake-signed native tile, rebuilt by tools/pcclaunch/Makefile
+tools/pcclaunch/PPSA*/
 cloudcache/
 npsso.txt
 # the Xbox refresh token, kept so a sign-in survives into the next run

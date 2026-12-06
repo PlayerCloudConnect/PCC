@@ -43,6 +43,18 @@ redistribute it under the same terms.
 | [stb_image](https://github.com/nothings/stb) | MIT or Unlicense | store artwork (`third_party/stb`) |
 | [ps5-payload-dev SDK](https://github.com/ps5-payload-dev/sdk) | mixed, see that project | the toolchain and libc |
 
+### Files copied verbatim from the SDK
+
+`tools/pcclaunch/make_fself.py` and `tools/pcclaunch/eboot.x` are copied
+unmodified from `samples/install_app/` in the
+[ps5-payload-dev SDK](https://github.com/ps5-payload-dev/sdk), which is
+**GPL-3.0-or-later, (C) John Toernblom**. They are the fake-signer and the
+linker script for a native eboot, and there is no point reimplementing
+either: the signature fields are what the loader accepts, not a design
+decision. GPL-3.0 is compatible with AGPL-3.0 here. `tools/pcclaunch/eboot.c`
+is PCC's own, but its `__syscall` helper and `_start` follow that sample's
+shape closely, because a freestanding binary has only one.
+
 ### A note on x264
 
 PCC only ever decodes. x264 is an **encoder**, and is linked only because the
