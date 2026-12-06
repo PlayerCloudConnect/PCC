@@ -26,13 +26,22 @@ pcc.elf that already works and changes two things about it.
    produce a binary the payload path could no longer load, and the websrv
    route has to keep working while this is unproven.
 
-2. sce_module/libc.prx. Every native app on the console ships one next to
-   eboot.bin - PPSA99350, PPSA99002, PPSA99930 all do. It is Sony's, not
-   ours, so it is not committed here: take it off the console from any
-   installed native app, e.g.
+   eboot.bin - PPSA99350, PPSA99002, PPSA99930 all do.
 
-     curl http://<console>:8080/fs/data/homebrew/PPSA99350/sce_module/libc.prx \\
-          -o assets/sce_module/libc.prx
+   CORRECTED 2026-12-06. This used to say "It is Sony's, not ours, so it
+   is not committed here", and told you to curl it off PPSA99350. That was
+   wrong, and wrong in a way that mattered: it is why assembling a store
+   package was believed to be impossible.
+
+   The file is NOT Sony's. It is BlackBearReloaded's generated clean-room
+   runtime, GPL-3.0-or-later, and the copy on this console under PPSA99350
+   is byte-identical to one rebuilt from source here:
+
+     e6ff45d16adf687855cc3b33b0c8a4132b6504360b221e0a34c7e99fb3ba0036
+
+   tools/nativeproof/mklibc.sh generates and verifies it - built twice,
+   and nothing installed unless both copies match that digest. So PCC can
+   ship it, and the belief that it could not was a comment nobody checked.
 
 The param.json is the full native shape, read off PPSA99350 rather than
 invented - including applicationDrmType "free", without which the tile shows

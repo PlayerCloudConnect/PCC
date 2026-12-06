@@ -1,0 +1,32 @@
+/* Which symbols stay invisible to the loader.
+ *
+ * The native converter requires every dynamic symbol to be an IMPORT:
+ *
+ *     error: native converter does not yet publish application exports
+ *
+ * so anything this binary defines and leaves global makes the whole build
+ * fail. That is a blunt rule but a useful one - it means the list below is
+ * checked on every build and cannot drift.
+ *
+ * Supersedes the tooling's own app-symbols.map, whose two entries are kept
+ * here verbatim; a second --version-script does not merge with the first.
+ */
+{
+    local:
+        /* The tooling's: replacement operator new/delete stay internal. */
+        _Zn*;
+        _Zd*;
+
+        /* dlmalloc, compiled under USE_DL_PREFIX. */
+        dl*;
+
+        /* The interposed allocator and the keyboard stand-ins. */
+        __wrap_*;
+
+        /* PCC's direct-memory backing store. */
+        pcc_dm_*;
+        ps5_fp_ieee;
+
+        /* The dynamic-loading stubs: nothing outside may bind to these. */
+        __dl*;
+};

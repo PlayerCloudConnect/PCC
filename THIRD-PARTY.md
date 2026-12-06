@@ -32,6 +32,7 @@ redistribute it under the same terms.
 | x264 | GPL-2.0-or-later | pulled in by the FFmpeg build in the SDK's ports |
 | SDL2 | Zlib | window, input, audio |
 | SDL2_ttf, FreeType | Zlib / FTL or GPL-2.0 | on-screen text |
+| [dlmalloc 2.8.6](https://gee.cs.oswego.edu/pub/misc/malloc.c) | MIT-0 | the heap, in the NATIVE APP build only - see below |
 | OpenSSL | Apache-2.0 | TLS, and the credential encryption in `pcc_secret.c` |
 | Opus | BSD-3-Clause | stream audio |
 | libcurl | curl (MIT-like) | every HTTPS call |
@@ -62,6 +63,39 @@ prebuilt FFmpeg in the SDK's ports was configured with it. Its presence is what
 makes that FFmpeg GPL rather than LGPL. Building FFmpeg without x264 would drop
 that, and would be worth doing if PCC ever needed to be anything other than
 AGPL — but libchiaki already requires AGPL, so it changes nothing today.
+
+## The allocator, and why the native build has one
+
+`tools/nativeproof/vendor/dlmalloc/malloc.c` is Doug Lea's malloc, taken
+unmodified from the author's distribution point (sha256 `be7be56b...`,
+MIT-0). It is linked into the **native app** build only; the websrv payload
+keeps using the console libc's heap and is unaffected.
+
+It is there because `malloc` imported from `libSceLibcInternal.prx` tops out
+at **8 MiB** in a title - one 1920x1080x4 framebuffer - while the same import
+inside websrv inherits SceSysCore's already-grown heap and never shows the
+limit. `tools/nativeproof/pcc_heap.c` configures dlmalloc onto PS5 direct
+memory and interposes it, which measured 976 MiB. The reasoning, the
+measurements and what the two-heap boundary costs are in
+[`docs/native-app.md`](docs/native-app.md).
+
+## The generated runtime module
+
+A native app ships `sce_module/libc.prx`. **It is not Sony's**, which this
+project believed for some weeks and which is why a store package looked
+impossible to assemble. It is BlackBearReloaded's generated clean-room
+runtime, GPL-3.0-or-later, from
+[ps5-native-app-boilerplate](https://github.com/mihawk-99/PS5_Vulkan) under
+`tooling/native`. `tools/nativeproof/mklibc.sh` rebuilds it from that source
+and verifies it - generated twice, and nothing installed unless both copies
+match the recorded digest `e6ff45d1...`, which is also the digest of the copy
+running under every native homebrew app on the test console.
+
+The same project's `ps5-native-tool`, `app_crt.cpp`, `app_cpp_runtime.cpp` and
+`ps5-pie.ld` (all GPL-3.0-or-later) are what convert an LLVM PIE into a PS5
+executable. They are build tooling and the first two are linked in. GPLv3
+section 13 permits the combination with PCC's AGPL-3.0, and the combined work
+is AGPL.
 
 ## Protocol work that is not code
 

@@ -44,3 +44,7 @@ steam.dat
 # Stamp files that make a changed TITLEID invalidate the objects it is
 # compiled into (tools/pccstage, tools/pcclaunch).
 .titleid
+
+# The native-app proof: build tree and the title folder it assembles.
+tools/nativeproof/build/
+tools/nativeproof/dist/
