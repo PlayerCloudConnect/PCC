@@ -30,6 +30,11 @@ TOOL=${PROOF_NATIVE_TOOL:-$TOOLING/build/host/ps5-native-tool}
 NATIVE=$TOOLING/tooling/native
 HB=$SDK/target/user/homebrew
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# The native app's production pieces - heap, support, symbol map,
+# libc.prx generator - live in native/, not here. This probe uses the
+# same files the real build does, deliberately: a probe that proves
+# something about different code proves nothing.
+NATIVEDIR=$HERE/../../native
 OUT=$HERE/build
 TITLEID=${TITLEID:-PPSA99778}
 APP=$HERE/dist/$TITLEID
@@ -53,21 +58,31 @@ cc -std=c++20 -O2 -fno-exceptions -fno-rtti -c "$NATIVE/app_crt.cpp" -o "$OUT/ap
 cc -std=c++20 -O2 -fno-exceptions -fno-rtti -c "$NATIVE/app_cpp_runtime.cpp" -o "$OUT/app_cpp_runtime.o"
 cc -std=gnu11 -O2 -Wall -I"$HB/include" -I"$HB/include/SDL2" -D_REENTRANT -D_THREAD_SAFE \
    -c "$HERE/probe.c" -o "$OUT/probe.o"
-cc -std=gnu11 -O2 -Wall -c "$HERE/support.c" -o "$OUT/support.o"
+cc -std=gnu11 -O2 -Wall -c "$NATIVEDIR/support.c" -o "$OUT/support.o"
 # PCC's own heap. -I"$HERE" so pcc_heap.c can include vendor/dlmalloc/malloc.c
 # by its repository path. NOT -Wall here: malloc.c is vendored unmodified and
 # warns under this compiler, and the alternative is editing a file whose whole
 # value is that it is the author's.
-cc -std=gnu11 -O2 -I"$HERE" -c "$HERE/pcc_heap.c" -o "$OUT/pcc_heap.o"
+cc -std=gnu11 -O2 -I"$NATIVEDIR" -c "$NATIVEDIR/pcc_heap.c" -o "$OUT/pcc_heap.o"
+
+# The interposed symbols come from native/wrapped.txt - one list for this
+# build and for the probe, so the probe cannot prove something about a
+# different set of wraps.
+WRAPS=()
+while read -r sym; do
+    sym=${sym%#*}
+    sym=${sym// /}
+    [ -n "$sym" ] && WRAPS+=("--wrap=$sym")
+done < "$NATIVEDIR/wrapped.txt"
 
 echo "== linking the intermediate PIE"
 rm -f "$OUT/llvm-pie.elf"
 "$SDK/bin/prospero-lld" -T "$NATIVE/ps5-pie.ld" \
     --gc-sections --eh-frame-hdr --no-dynamic-linker \
-    -z nodynamic-undefined-weak --error-limit=0     --wrap=sceKeyboardInit --wrap=sceKeyboardOpen \
+    --error-limit=0     "${WRAPS[@]}" \
     --wrap=malloc --wrap=calloc --wrap=realloc --wrap=free \
     --wrap=posix_memalign --wrap=memalign --wrap=strdup \
-    --version-script "$HERE/app-local.map" --exclude-libs=ALL -e _start \
+    --version-script "$NATIVEDIR/app-local.map" --exclude-libs=ALL -e _start \
     -o "$OUT/llvm-pie.elf" \
     "$OUT/app_crt.o" "$OUT/app_cpp_runtime.o" "$OUT/probe.o" "$OUT/support.o" \
     "$OUT/pcc_heap.o" \
@@ -104,7 +119,7 @@ cp "$HERE/../../assets/icon0.png" "$APP/sce_sys/icon0.png"
 # the generated one is GPL and reproduces byte for byte. Cached in build/,
 # because this folder is rebuilt from scratch every run.
 if [ ! -f "$OUT/libc.prx" ]; then
-    bash "$HERE/mklibc.sh" "$OUT/libc.prx"
+    bash "$NATIVEDIR/mklibc.sh" "$OUT/libc.prx"
 fi
 cp "$OUT/libc.prx" "$APP/sce_module/libc.prx"
 

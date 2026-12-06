@@ -18,7 +18,11 @@ ELF ?= pcc.elf
 # PPSA99777, self-reserved: homebrew title IDs are first come, first served,
 # and this one is unclaimed both in the catalogue and on any console here.
 # KEEP00001 was made up before the store rules were known and matched nothing.
-TITLEID := PPSA99777
+# Overridable, so the native app can be built and installed under a spare id
+# without replacing the tile that works. The native build is not proven on
+# this console until it is, and losing a working PCC to prove it is a bad
+# trade: make TITLEID=PPSA99779
+TITLEID ?= PPSA99777
 # Read from src/main.c, which is the one place the version is written.
 # It used to be a literal here and had drifted four minor versions behind.
 VERSION := $(shell sed -n 's/^#define PCC_VERSION "\(.*\)"/\1/p' src/main.c)
@@ -79,6 +83,10 @@ CFLAGS += -Wno-unknown-pragmas
 # still looked for a folder that no longer exists. -MMD writes a .d per object
 # naming every header it read; -MP adds phony targets so a DELETED header does
 # not break the build with "no rule to make target".
+# Set by scripts/build-native.sh to -DPCC_NATIVE_APP=1. The payload must
+# never see it: see the exit path in src/main.c.
+CFLAGS += $(PCC_EXTRA_CFLAGS)
+
 CFLAGS += -MMD -MP
 CFLAGS += -I$(HB)/include -I$(HB)/include/SDL2 -D_REENTRANT -D_THREAD_SAFE
 CFLAGS += $(CHIAKI_INC) -DPCC_ENABLE_CHIAKI
@@ -128,7 +136,10 @@ LIBS := -L$(HB)/lib \
 # websrv homebrew package layout: /data/homebrew/PCC/{eboot.elf,sce_sys/icon0.png}
 DIST := dist/PCC
 
-BUILD := build
+# Overridable so the native app build can keep its objects apart from the
+# payload's. They are NOT interchangeable any more: the native build defines
+# PCC_NATIVE_APP, and that changes how PCC exits.
+BUILD ?= build
 SRCS := $(wildcard src/*.c)
 OBJS := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
 
@@ -160,11 +171,11 @@ QR_OBJ := $(BUILD)/qrcodegen.o
 all: $(ELF)
 
 # PCC sources: our strict flags (-Wall -Werror).
-$(BUILD)/%.o: src/%.c | $(BUILD)
+$(BUILD)/%.o: src/%.c .titleid | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # .opp rather than .o so the two rules cannot collide on a name.
-$(BUILD)/%.opp: src/%.cpp | $(BUILD)
+$(BUILD)/%.opp: src/%.cpp .titleid | $(BUILD)
 	$(CXX) $(CFLAGS) -std=c++17 $(RTC_INC) -c -o $@ $<
 
 # chiaki's ffmpegdecoder.c: third-party, so drop -Werror (keep warnings visible).
@@ -176,6 +187,16 @@ $(QR_OBJ): $(QR_SRC) | $(BUILD)
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+# TITLEID reaches the objects through -DPCC_DIR, so changing it must rebuild
+# them. Without this, `make TITLEID=other` relinks nothing and the binary
+# still reads the previous title's folder.
+.titleid: FORCE
+	@printf '%s' '$(TITLEID)' | cmp -s - $@ || printf '%s' '$(TITLEID)' > $@
+
+FORCE:
+
+.PHONY: FORCE
 
 # Linked with the C++ driver: pcc_xcloud.cpp needs libc++, and the WebRTC
 # archives go inside the same group as everything else so cross-archive
@@ -191,8 +212,27 @@ $(ELF): $(OBJS) $(CXXOBJS) $(FFDEC_OBJ) $(QR_OBJ) $(RTC_ARCHIVES)
 release: package
 	python3 scripts/release.py
 
+# Everything compiled from PCC's own sources, with no link step.
+#
+# scripts/build-native.sh links these itself rather than going through the
+# SDK's compiler driver. A native title needs a different CRT, a different
+# linker script and different symbol visibility from a payload, and the
+# driver supplies the payload's - that is the whole difference between the
+# two builds, so the objects are shared and only the link differs.
+.PHONY: objs
+objs: $(OBJS) $(CXXOBJS) $(FFDEC_OBJ) $(QR_OBJ)
+
+# Ask this Makefile what a variable holds, so a script does not have to keep
+# its own copy of the library lists and drift from them:
+#
+#     make print-LIBS
+#
+# Everything about which archives PCC links stays defined in one place.
+print-%:
+	@echo '$($*)'
+
 clean:
-	rm -f $(ELF)
+	rm -f $(ELF) .titleid
 	rm -rf dist $(BUILD)
 
 # The generated .d files, pulled in if they exist. Wildcard rather than a

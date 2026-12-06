@@ -133,3 +133,92 @@ __wrap_sceKeyboardOpen(int user_id, int type, int index, void *param)
      * leaves g_keyboard_handle at -1. */
     return -1;
 }
+
+/* sceImeDialogGetStatus, called on an IME that was never initialised.
+ *
+ * SDL's PS5_Keyboard_PumpEvents opens with PS5_ImeDialog_PumpEvents(), and
+ * that calls sceImeDialogGetStatus() BEFORE the `g_keyboard_handle <= 0`
+ * guard that protects everything else in the function. So every single
+ * SDL_PumpEvents reaches into libSceImeDialog - a module this binary
+ * declares and never initialises.
+ *
+ * Same shape as sceKeyboardInit: invisible to a payload, because websrv runs
+ * PCC inside SceSysCore where the system has already set the IME up, and
+ * fatal to a title, where nothing has. It is what stops PCC at "splash
+ * hidden, playing intro": the intro calls SDL_PumpEvents to drain the button
+ * that launched the app, and that is PCC's first pump.
+ *
+ * NOT stubbed flat. SCE_IME_DIALOG_STATUS_NONE is 0 and SDL's
+ * g_ime_dialog_status starts there, so returning 0 makes that function
+ * return immediately and touch nothing - but returning 0 forever would also
+ * mean an on-screen keyboard that never reports a result, and PCC uses one
+ * for PIN entry. So the status is faked only until a dialog actually exists:
+ * once sceImeDialogInit has succeeded, the real status is passed through and
+ * the IME works as it does in the payload. If it never succeeds, nothing is
+ * lost that was working.
+ */
+int sceImeDialogInit(const void *, void *);
+int sceImeDialogTerm(void);
+int sceImeDialogGetStatus(void);
+
+int __real_sceImeDialogInit(const void *, void *);
+int __real_sceImeDialogTerm(void);
+int __real_sceImeDialogGetStatus(void);
+
+int __wrap_sceImeDialogInit(const void *, void *);
+int __wrap_sceImeDialogTerm(void);
+int __wrap_sceImeDialogGetStatus(void);
+
+#define SCE_IME_DIALOG_STATUS_NONE 0
+
+/* Whether a dialog has been created and not yet torn down. */
+static int ime_dialog_live;
+
+int
+__wrap_sceImeDialogInit(const void *param, void *extra)
+{
+    int rc = __real_sceImeDialogInit(param, extra);
+
+    if (rc == 0) {
+        ime_dialog_live = 1;
+    }
+    return rc;
+}
+
+int
+__wrap_sceImeDialogTerm(void)
+{
+    ime_dialog_live = 0;
+    return __real_sceImeDialogTerm();
+}
+
+int
+__wrap_sceImeDialogGetStatus(void)
+{
+    if (!ime_dialog_live) {
+        return SCE_IME_DIALOG_STATUS_NONE;
+    }
+    return __real_sceImeDialogGetStatus();
+}
+
+/* ---- a net under main's exit --------------------------------------------
+ *
+ * app_crt.cpp declares catchReturnFromMain weak so an application can hook
+ * the moment main returns, and this used it to find out where PCC crashed on
+ * exit. The answer was nowhere near here: PCC now ends with
+ * sceSystemServiceLoadExec("exit", 0), which is how a PS5 title leaves, and
+ * main never returns at all.
+ *
+ * Kept because it costs three lines and covers the case where it does - a
+ * future edit that drops that call, or a system that refuses it - which would
+ * otherwise be a silent crash with an empty trace again.
+ */
+void pcc_diag(const char *tag, const char *fmt, ...);
+
+void catchReturnFromMain(int status);
+
+void
+catchReturnFromMain(int status)
+{
+    pcc_diag("exit", "returned from main, status=%d - entering exit()", status);
+}

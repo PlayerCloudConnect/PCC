@@ -1,0 +1,47 @@
+# Symbols interposed at link time, for both the native app build
+# (scripts/build-native.sh) and the probe (tools/nativeproof/build.sh). One
+# list, because the probe proving something about a different set of wraps
+# would prove nothing.
+#
+# Blank lines and # comments ignored. Each name becomes --wrap=<name>, and the
+# stand-in is __wrap_<name> in native/support.c or native/pcc_heap.c.
+
+# sceKeyboardInit does not return in a title. PCC is pad-driven and SDL
+# discards the result, so both are refused cleanly. See native/support.c.
+sceKeyboardInit
+sceKeyboardOpen
+
+# sceImeDialogGetStatus, reached by SDL on EVERY SDL_PumpEvents through
+# PS5_ImeDialog_PumpEvents, before the guard that protects the rest of that
+# function - on an IME this binary never initialises. Faked as "no dialog"
+# until sceImeDialogInit actually succeeds, so the on-screen keyboard still
+# works if it can. See native/support.c.
+sceImeDialogInit
+sceImeDialogTerm
+sceImeDialogGetStatus
+
+# The allocator. A title's libSceLibcInternal heap is 8 MiB - one framebuffer -
+# so every one of these goes to dlmalloc over direct memory instead.
+malloc
+calloc
+realloc
+free
+posix_memalign
+memalign
+aligned_alloc
+
+# libc functions that RETURN heap memory to their caller. Each one left
+# unwrapped is an allocation from the 8 MiB heap that app code will later pass
+# to our free - which the bounds check in __wrap_free handles correctly, but
+# which spends a heap PCC cannot afford to spend. Wrapped so the memory comes
+# from the right place to begin with.
+#
+# These four are the ones the link actually asks for; adding a name nothing
+# references would only create dead code. Re-check after any dependency
+# change with:
+#
+#   grep -xE 'strndup|vasprintf|asprintf|getline|...' build/native/undef.txt
+strdup
+strndup
+vasprintf
+realpath

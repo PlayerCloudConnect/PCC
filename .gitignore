@@ -48,3 +48,6 @@ steam.dat
 # The native-app proof: build tree and the title folder it assembles.
 tools/nativeproof/build/
 tools/nativeproof/dist/
+
+# mklibc.sh keeps its two-pass work tree here.
+native/build/

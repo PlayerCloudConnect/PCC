@@ -52,19 +52,47 @@
 
 /* ---- the backing store ------------------------------------------------- */
 
+#include <limits.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 int sceKernelAllocateMainDirectMemory(size_t, size_t, int, intptr_t *);
 int sceKernelMapDirectMemory(void **, size_t, int, int, intptr_t, size_t);
 
-/* From SDL's ps5 video driver, which is the only worked example on this
- * console of these calls succeeding: alignment 0x20000, memory type 3,
- * protection 0x33. */
+/* Alignment comes from SDL's ps5 video driver, the only worked example on
+ * this console of these calls succeeding.
+ *
+ * THE MEMORY TYPE DOES NOT.
+ * -------------------------
+ * This first copied SDL's type 3 and protection 0x33 wholesale, and PCC ran
+ * at about one frame per second as a result.
+ *
+ * Type 3 is write-combined memory - GARLIC, in the PS4 names this console
+ * inherited. It is exactly right for SDL's framebuffer, which the display
+ * scans out of and which the CPU only ever writes. It is exactly wrong for a
+ * general heap, because a CPU READ from write-combined memory does not go
+ * through the cache. PCC's whole working set was living there: ffmpeg's frame
+ * buffers, SDL's shadow surface, every blit source, every structure the UI
+ * walks. One frame per second is what that costs.
+ *
+ * Type 0 is WB_ONION, write-back cached and CPU-coherent, which is what a
+ * heap wants. Protection drops the GPU bits with it: 0x3 is CPU read/write,
+ * where 0x33 also granted the GPU access this memory has no use for.
+ *
+ * SDL's framebuffer is untouched by this - it does its own allocation with
+ * its own type, as it should. */
 #define DM_ALIGN 0x20000UL
-#define DM_TYPE  3
-#define DM_PROT  0x33
+
+/* Write-back cached, CPU read/write: a heap. */
+#define DM_TYPE_CACHED 0
+#define DM_PROT_CPU    0x3
+
+/* What SDL's framebuffer uses, kept only as the fallback below. */
+#define DM_TYPE_WC     3
+#define DM_PROT_WC     0x33
 
 /* dlmalloc's failure value. Defined here because malloc.c defines MFAIL
  * further down, after this code. */
@@ -92,6 +120,10 @@ static struct {
 } dm_seg[DM_MAX_SEGMENTS];
 
 static unsigned dm_seg_count;
+
+/* Set if any segment had to fall back to write-combined memory. Read by
+ * main() so a slow heap is reported rather than merely felt. */
+int pcc_dm_slow;
 
 /* Bounds over every segment, so the common case - a pointer that is not ours
  * at all - costs two compares instead of a scan. free is hot. */
@@ -142,6 +174,8 @@ pcc_dm_map(size_t len)
 {
     intptr_t paddr = 0;
     void *vaddr = NULL;
+    int type;
+    int prot;
 
     /* Out of room to remember another one; see DM_MAX_SEGMENTS. */
     if (dm_seg_count >= DM_MAX_SEGMENTS) {
@@ -149,11 +183,23 @@ pcc_dm_map(size_t len)
     }
 
     /* dlmalloc granularity-aligns every size it asks for, and the
-     * granularity set below is a multiple of DM_ALIGN, so len always is. */
-    if (sceKernelAllocateMainDirectMemory(len, DM_ALIGN, DM_TYPE, &paddr)) {
-        return HEAP_MFAIL;
+     * granularity set below is a multiple of DM_ALIGN, so len always is.
+     *
+     * Cached memory first. The fallback to write-combined exists because a
+     * slow heap beats no heap: if this console will not give out WB_ONION in
+     * these sizes, PCC should still run, badly, and say so once rather than
+     * fail to start. pcc_dm_slow records which happened. */
+    type = DM_TYPE_CACHED;
+    prot = DM_PROT_CPU;
+    if (sceKernelAllocateMainDirectMemory(len, DM_ALIGN, type, &paddr)) {
+        type = DM_TYPE_WC;
+        prot = DM_PROT_WC;
+        if (sceKernelAllocateMainDirectMemory(len, DM_ALIGN, type, &paddr)) {
+            return HEAP_MFAIL;
+        }
+        pcc_dm_slow = 1;
     }
-    if (sceKernelMapDirectMemory(&vaddr, len, DM_PROT, 0, paddr, DM_ALIGN)
+    if (sceKernelMapDirectMemory(&vaddr, len, prot, 0, paddr, DM_ALIGN)
         || vaddr == NULL) {
         /* Deliberately not released: sceKernelReleaseDirectMemory is the
          * right call here, but a failed map leaves this reservation in a
@@ -269,6 +315,7 @@ pcc_dm_unmap(void *addr, size_t len)
  * Only the three that a foreign pointer can arrive through are declared. */
 void *__real_realloc(void *, size_t);
 void __real_free(void *);
+char *__real_realpath(const char *, char *);
 
 void *__wrap_malloc(size_t);
 void *__wrap_calloc(size_t, size_t);
@@ -277,6 +324,10 @@ void __wrap_free(void *);
 int __wrap_posix_memalign(void **, size_t, size_t);
 void *__wrap_memalign(size_t, size_t);
 char *__wrap_strdup(const char *);
+void *__wrap_aligned_alloc(size_t, size_t);
+char *__wrap_strndup(const char *, size_t);
+int __wrap_vasprintf(char **, const char *, va_list);
+char *__wrap_realpath(const char *, char *);
 
 void *
 __wrap_malloc(size_t n)
@@ -339,4 +390,99 @@ __wrap_strdup(const char *src)
         memcpy(dst, src, n);
     }
     return dst;
+}
+
+/* ---- the libc functions that hand their caller a heap pointer ----------
+ *
+ * strdup above was the first one found, by enumerating which of libc's
+ * allocating functions are imports here. These are the rest that the link
+ * actually asks for. Each one left alone would allocate out of the console
+ * libc's 8 MiB heap, which is a heap PCC cannot afford to spend - and
+ * aligned_alloc is the one that matters, because C11 aligned allocation is
+ * what a media library reaches for when it wants a buffer the SIMD paths can
+ * use.
+ *
+ * __wrap_free's bounds check means an unwrapped one would not CORRUPT
+ * anything - the pointer would be recognised as foreign and handed back to
+ * the real libc. It would just quietly exhaust 8 MiB and fail. That is a
+ * worse failure to diagnose than a crash, which is why these are wrapped
+ * rather than left to the safety net.
+ */
+void *
+__wrap_aligned_alloc(size_t align, size_t size)
+{
+    return dlmemalign(align, size);
+}
+
+char *
+__wrap_strndup(const char *src, size_t limit)
+{
+    size_t n = 0;
+    char *dst;
+
+    if (src == NULL) {
+        return NULL;
+    }
+    while (n < limit && src[n] != 0) {
+        n++;
+    }
+    dst = dlmalloc(n + 1);
+    if (dst != NULL) {
+        memcpy(dst, src, n);
+        dst[n] = 0;
+    }
+    return dst;
+}
+
+/* Measured with a null buffer first, which is what vsnprintf is for. The
+ * va_list is copied because one pass consumes it. */
+int
+__wrap_vasprintf(char **out, const char *fmt, va_list ap)
+{
+    va_list probe;
+    char *buf;
+    int want;
+    int wrote;
+
+    va_copy(probe, ap);
+    want = vsnprintf(NULL, 0, fmt, probe);
+    va_end(probe);
+    if (want < 0) {
+        return -1;
+    }
+    buf = dlmalloc((size_t)want + 1);
+    if (buf == NULL) {
+        return -1;
+    }
+    wrote = vsnprintf(buf, (size_t)want + 1, fmt, ap);
+    if (wrote < 0) {
+        dlfree(buf);
+        return -1;
+    }
+    *out = buf;
+    return wrote;
+}
+
+/* realpath allocates only when the caller passes no buffer, so the wrap is
+ * just about which heap that buffer comes from; the resolving itself stays
+ * libc's. curl is what asks for this. */
+char *
+__wrap_realpath(const char *path, char *resolved)
+{
+    char *buf;
+    char *got;
+
+    if (resolved != NULL) {
+        return __real_realpath(path, resolved);
+    }
+    buf = dlmalloc(PATH_MAX);
+    if (buf == NULL) {
+        return NULL;
+    }
+    got = __real_realpath(path, buf);
+    if (got == NULL) {
+        dlfree(buf);
+        return NULL;
+    }
+    return got;
 }
