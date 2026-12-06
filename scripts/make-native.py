@@ -65,6 +65,7 @@ AUTH_INFO = (
     "00 00 00 00")
 
 ET_SCE_EXEC_ASLR = 0xFE10
+NUL = bytes([0])
 
 # Everything PCC reads at runtime, relative to its own folder.
 DATA = ["font.ttf", "ca-bundle.crt", "home-bg.jpg", "games-bg.jpg"]
@@ -118,6 +119,36 @@ def retype_elf(src, dst):
     return old
 
 
+def sprx_to_prx(path):
+    """Rename the modules this binary imports from .sprx to .prx.
+
+    Measured, not guessed. Steam Remote Play (PPSA99350) is a native app that
+    launches on this console, and pulling its eboot.bin apart shows it needs
+    exactly ten modules, every one of them .prx:
+
+        libkernel.prx  libSceLibcInternal.prx  libSceSystemService.prx
+        libSceUserService.prx  libScePad.prx  libSceAudioOut.prx
+        libSceVideoOut.prx  libSceNet.prx  libSceSysmodule.prx
+        libSceVideodec2.prx
+
+    PCC asks for the same libraries spelled .sprx, because that is the SONAME
+    the payload sysroot's stubs carry. Three native launches died before main
+    with no notification and CE-107750-0, which is what an unresolvable
+    dynamic link looks like from outside.
+
+    Patched in the string table rather than relinked: ".sprx" + NUL and
+    ".prx" are both six bytes, so every name keeps its offset and the
+    one orphan byte left behind sits after a terminator where nothing reads
+    it. Relinking would mean rebuilding the stubs with different SONAMEs,
+    which is a bigger change for the same bytes on disk.
+    """
+    data = io.open(path, "rb").read()
+    out = data.replace(b".sprx" + NUL, b".prx" + NUL + NUL)
+    io.open(path, "wb").write(out)
+    n = out.count(b".prx" + NUL)
+    return n
+
+
 def main():
     ver = version()
     out = os.path.join(ROOT, "dist", TITLE_ID)
@@ -141,6 +172,7 @@ def main():
     staged = os.path.join(ROOT, "dist", "pcc-sce.elf")
     old = retype_elf(elf, staged)
     print("e_type 0x%04x -> 0x%04x (ET_SCE_EXEC_ASLR)" % (old, ET_SCE_EXEC_ASLR))
+    print("module names .sprx -> .prx: %d" % sprx_to_prx(staged))
 
     signer = os.path.join(ROOT, "tools", "pcclaunch", "make_fself.py")
     eboot = os.path.join(out, "eboot.bin")
