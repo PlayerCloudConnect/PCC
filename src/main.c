@@ -736,8 +736,12 @@ int main(void)
 {
     boot_log("main() reached, v" PCC_VERSION);
     /* On screen, because a notification needs no writable path and no
-     * stdout. If the owner sees this, main() ran; if he does not, it did not. */
-    pcc_notify("PCC: main() reached");
+     * stdout. If this appears, main() ran; if it does not, it did not - that
+     * is what it is for, and it stayed through six rejected builds that never
+     * reached it. The wording is the product's, not the diagnosis's; the
+     * boot_log line above keeps the literal "main() reached" for fault
+     * finding, where it is the whole point. */
+    pcc_notify("Player Cloud Connected");
 
     char chiaki_status[96];
     ChiakiLog chiaki_log_obj;
@@ -893,9 +897,12 @@ int main(void)
                  set.res, set.fps, set.codec ? "H265" : "H264", limits.note);
         pcc_notify(m);
     } else {
+        /* The no-pad case keeps its warning: without a pad there is no way
+         * to drive PCC, and saying only "Cloud Unlocked" would leave someone
+         * staring at a screen that does not respond. */
         pcc_notify(pad
-            ? "PCC ready - D-pad to move, Cross selects"
-            : "PCC ready (no pad found - PS button to exit)");
+            ? "Cloud Unlocked"
+            : "Cloud Unlocked (no pad found - PS button to exit)");
     }
 
     /* PCC palette */
@@ -966,7 +973,7 @@ int main(void)
         { "Settings",       "Stream quality, the exit combo, credentials.",          "", PCC_HOME_NONE },
         { "Signing in",     "What each backend needs, and where to get it.",         "", PCC_HOME_NONE },
         { "About",          "What PCC is, and what it is built from.",               "", PCC_HOME_NONE },
-        { "Exit",           "Close PCC and go back to the loader.",                  "", PCC_HOME_NONE },
+        { "Exit",           "Close PCC, or hold Circle for three seconds.",          "", PCC_HOME_NONE },
     };
 
     int stick_l_held = 0, stick_r_held = 0;
@@ -1012,6 +1019,11 @@ int main(void)
 #define PCC_QUIT_HOLD_MS 3000u
     Uint32 circle_since = 0;
     Uint32 circle_held  = 0;
+    /* Rendered once, on the first hold, and kept. The bar alone says that
+     * something is happening but not what, and this is drawn with the bar
+     * rather than through the legend strip because the legend path is skipped
+     * on the home screen - which is exactly where someone holds Circle. */
+    SDL_Surface *quitTx = NULL;
 
     while (running) {
         SDL_Event e;
@@ -1612,12 +1624,7 @@ int main(void)
         }
 
         legend[0][0] = legend[1][0] = '\0';
-        if (view == VIEW_MENU) {
-            /* The hold is not discoverable from a progress bar nobody has
-             * started, so the panel says it outright. */
-            snprintf(legend[0], sizeof legend[0],
-                     PCC_B_CROSS ": open    hold " PCC_B_CIRCLE " 3s: exit PCC");
-        }
+
         if (have_home && view != VIEW_MENU) {
             SDL_SetClipRect(s, &inner);
         }
@@ -2206,6 +2213,17 @@ int main(void)
             SDL_Rect fill = track;
             fill.w = (int)(PCC_TILE_W * frac);
             SDL_FillRect(s, &fill, SDL_MapRGB(s->format, 200, 27, 216));
+
+            if (!quitTx && fSmall) {
+                quitTx = pcc_ui_render(fSmall,
+                                       "Leaving PCC - keep holding "
+                                       PCC_B_CIRCLE);
+            }
+            if (quitTx) {
+                pcc_ui_blit(s, quitTx,
+                            PCC_TILE_X + (PCC_TILE_W - quitTx->w) / 2,
+                            track.y - quitTx->h - 8);
+            }
         }
 
         SDL_UpdateWindowSurface(win);
@@ -2223,6 +2241,7 @@ int main(void)
         pcc_settings_save(&set);
     }
 
+    if (quitTx) SDL_FreeSurface(quitTx);
     if (titleTx) SDL_FreeSurface(titleTx);
     if (chiakiTx) SDL_FreeSurface(chiakiTx);
     free_surfaces(labelTx, NITEMS);
