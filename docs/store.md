@@ -274,3 +274,68 @@ the user to do beyond having the usual payloads running.** The forwarder work
 was only ever a workaround for not being native, and a native app does not
 need one.
 
+
+## Resolved: the tile launches (2026-12-06)
+
+Six rounds. Writing down what was actually true, including the two things
+above and in earlier commits that were wrong.
+
+### What the loader rejected, and it was two bytes
+
+Every failed launch - the 35 MB dynamically linked `eboot.bin` and the 5 KB
+freestanding stub alike - died before `main()`, with no notification, no
+log and a generic error. The cause was `e_ident`:
+
+| binary | `EI_OSABI` | `EI_ABIVERSION` |
+| --- | --- | --- |
+| PPSA99350 (launches) | 9 (FreeBSD) | 2 |
+| PPSA99930 (launches) | 9 (FreeBSD) | 2 |
+| PCC native (rejected) | 0 (SYSV) | 0 |
+| pcclaunch (rejected) | 0 (SYSV) | 0 |
+
+`e_ident` is read before `e_type` and before any segment, so this rejected
+both binaries identically no matter what else was fixed - `e_type`, the
+kernel library, `.sprx` -> `.prx`, `PT_SCE_PROCPARAM`. It is listed as the
+first requirement in heydemoura/ps5-forwarder-manager's
+`docs/NATIVE_TOOLING.md`, which was read before all that work and skipped
+past. `scripts/set-sce-abi.py` sets it, before `make_fself`.
+
+### What ships: stub plus payload, and it is a native app
+
+`tools/pcclaunch` is a freestanding eboot - no libc, own `_start`, raw
+syscalls, **imports nothing** - that asks websrv over loopback to launch
+`pcc.elf`. With no imports there are no NIDs to resolve, which is why a
+5 KB stub can be a native app and a 35 MB one cannot. Confirmed on console:
+
+```
+--- pcclaunch reached main
+socket ok
+connected to websrv
+```
+
+It stops there because websrv hijacks `SceSysCore` and tears the stub down
+mid-request. That is the launch succeeding.
+
+### Corrections
+
+- **A full native PCC is not reachable by patching.** Sony's loader resolves
+  imports by NID hash with SCE-specific dynamic tags and module ids; PCC's
+  ELF carries ordinary ELF symbol names. `ps5-native-tool` exists to emit
+  that, and its own hardware-validated baseline is a graphical Hello World.
+  The paragraph above claiming the port was "mostly packaging" was wrong.
+- **A stub that chain-loads a payload is not disqualified.** PPSA99930 on
+  this console is Forwarder Manager - a chain-loader, catalogued, native.
+  The earlier claim that the catalogue takes only self-contained native apps
+  was not supported by anything, and is worth confirming with the maintainer
+  rather than assumed either way.
+- **A forwarder cannot launch PCC.** Its launcher works by
+  `sceSystemServiceLaunchApp(TITLEID)` with argv, so it forwards only to an
+  installed native app. `/data/forwarder-manager/launcher.log` has the
+  attempt: `argv[1] = /data/homebrew/PCC/pcc.elf`, target `PPSA00000`,
+  `0x80940031`.
+- **`/data` is writable by a native app.** The missing boot log was blamed
+  on a sandbox; `/data/forwarder-manager/launcher.log` disproves it. The
+  binary simply never ran.
+- **websrv ignores `Range`.** A ranged read returns the file from offset 0,
+  which will quietly fool a byte-offset check. Download and compare instead.
+  FTP on 2121 still serves stale content; verify through websrv.
