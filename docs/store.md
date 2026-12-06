@@ -202,3 +202,75 @@ console and point it at `/data/homebrew/PCC/pcc.elf`. `tools/pcclaunch` and
 `tools/pccstage` stay in the tree because what they established is written
 down in their comments, but neither should be developed further.
 
+## Submission to the Prospero Store, re-checked 2026-12-06
+
+Read from the catalogue's own `docs/` (`submitting.md`, `artifact-formats.md`,
+`review-policy.md`) rather than inferred, and cross-checked against
+prosperostore.net, which agrees and adds nothing. 282 apps listed.
+
+### What is required
+
+| | |
+|---|---|
+| A **native PS5 app** | installed as its own title: `eboot.bin` + `sce_sys/param.json` |
+| A **public GitHub repository** | no licence detected means the app lists as `Unlicensed` |
+| A **published release** | tagged with the version; drafts, CI artifacts and other download sites are not accepted |
+| One **`.zip` asset** | the folder `<TITLEID>/` at the top of the archive. The only format at the moment; `.ffpkg` and `.ffpfsc` are not accepted |
+| **`contentVersion`** | raised every release, PlayStation format `01.015.000`; this is how a console knows a copy is stale |
+| A **title ID** no listed app uses | not `PPSA99999` (the boilerplate default), not `CUSA`/`NPXS` |
+| A **type and category** | app, game or tool, plus one of eleven shelves |
+| A **square icon** | 512x512 PNG at a stable HTTPS URL, pinned to a tag or commit |
+| The **PR from the owning account** | otherwise it waits for a maintainer |
+
+CI verifies only that the asset's SHA-256 matches GitHub's own digest and that
+it is under 2 GiB. **The catalogue never downloads, opens or runs artifacts.**
+Everything else is maintainer review: publisher, provenance, distinctness,
+honesty, licence - and scope.
+
+### The one thing that disqualifies PCC today
+
+From `review-policy.md`, and in the same words in `submitting.md`:
+
+> **Scope.** The app is native PS5 homebrew: built for the PS5 and installed as
+> its own title (`eboot.bin`, `sce_sys/`). **ELF payloads**, PS4 packages,
+> backports, emulator ROMs and web pages are out of scope.
+
+PCC is an ELF payload. That is the whole gap, and it is the same gap that
+stops the home-screen tile working - the two problems are one problem.
+
+### What PCC already satisfies
+
+Title ID PPSA99777 (verified free across all 282 records); AGPL-3.0, which
+allows redistribution; an original app, not a fork of anything listed; a
+512x512 `sce_sys/icon0.png`; a repository owned by the submitting account;
+and `scripts/release.py`, which already emits a zip plus a sha256 and keeps
+`contentVersion` in step with `PCC_VERSION`. Packaging changes needed: the
+folder inside the archive must be named `PPSA99777`, not `PCC`, and the asset
+`PPSA99777.zip`.
+
+### Why this is more tractable than it sounded
+
+The SDK has **one toolchain and one sysroot**. `toolchain/prospero.mk` is what
+both the payload samples and `samples/install_app` use, and the 183 static
+libraries in `target/user/homebrew/lib` - SDL2, libavcodec, OpenSSL and the
+rest - are built with it. A native app is therefore not a different compiler
+or a different set of ports. What differs is the **link step** and the
+**signature**: the sample links `--static -T eboot.x` with no libc and then
+runs `make_fself.py`, while the apps that work on this console ship
+`sce_module/libc.prx` beside a dynamically linked `eboot.bin`.
+
+So the next experiment is cheap and decisive: fake-sign PCC's existing
+`pcc.elf` into an `eboot.bin`, ship `sce_module/libc.prx` with it, and install
+it as PPSA99777. If the loader accepts a dynamically linked, libc-using binary
+signed that way, the native port is mostly packaging. If it refuses it, the
+port is a real rebuild and we will know which.
+
+### End-user path once it is native
+
+ProsperoStore installs the `.zip` into `/data/homebrew/<TITLEID>/`,
+[ShadowMountPlus](https://github.com/drakmor/ShadowMountPlus) scans that folder
+and registers the title, and the tile appears. **No forwarder, and nothing for
+the user to do beyond having the usual payloads running.** The forwarder work
+was only ever a workaround for not being native, and a native app does not
+need one.
+
