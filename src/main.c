@@ -18,7 +18,9 @@
  */
 #define SDL_MAIN_HANDLED
 #include <stdio.h>
+#include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
 #include <strings.h>
 #include <stdlib.h>
 
@@ -62,6 +64,26 @@ typedef struct notify_request {
     char message[3075];
 } notify_request_t;
 int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
+
+/* A boot trace, written a line at a time to PCC_DIR "/boot.log".
+ *
+ * Launched from the home screen there is no stdout to read: every printf
+ * in this file goes nowhere. The same blindness cost an afternoon on the
+ * tile before pccstage started writing to a file instead, so PCC does it
+ * too. Reopened and appended per line, so a crash still leaves what came
+ * before it. Under websrv the printfs are visible and this is harmless.
+ */
+static void boot_log(const char *msg)
+{
+    int fd = open(PCC_DIR "/boot.log", O_WRONLY | O_CREAT | O_APPEND, 0777);
+
+    printf("[PCC] %s\n", msg);
+    if (fd >= 0) {
+        write(fd, msg, strlen(msg));
+        write(fd, "\n", 1);
+        close(fd);
+    }
+}
 
 static void pcc_notify(const char *msg)
 {
@@ -687,7 +709,13 @@ static void settings_build_rows(const PccSettings *set, TTF_Font *f,
 
 int main(void)
 {
-    printf("[PCC] v%s starting\n", PCC_VERSION);
+    {   /* start the boot trace empty, so it describes this run */
+        int fd = open(PCC_DIR "/boot.log", O_WRONLY | O_CREAT | O_TRUNC, 0777);
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+    boot_log("main() reached, v" PCC_VERSION);
 
     char chiaki_status[96];
     ChiakiLog chiaki_log_obj;
@@ -742,12 +770,14 @@ int main(void)
     setenv("SDL_VIDEODRIVER", "ps5", 1);
     setenv("SDL_AUDIODRIVER", "ps5", 1);
 
+    boot_log("about to SDL_Init");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_AUDIO) != 0) {
         printf("[PCC] SDL_Init failed: %s\n", SDL_GetError());
         pcc_notify("PCC: SDL_Init failed");
         return 1;
     }
 
+    boot_log("SDL_Init ok, creating window");
     SDL_Window *win = SDL_CreateWindow("PCC",
                                        SDL_WINDOWPOS_UNDEFINED,
                                        SDL_WINDOWPOS_UNDEFINED,
@@ -765,10 +795,13 @@ int main(void)
     /* We have a window, so the splash has something to give way to.
      * Harmless as a payload: there is no splash up, and the call just
      * returns. */
+    boot_log("window ok, hiding splash");
     sceSystemServiceHideSplashScreen();
 
+    boot_log("splash hidden, playing intro");
     pcc_intro_play(win);
 
+    boot_log("intro done, getting surface");
     SDL_Surface *s = SDL_GetWindowSurface(win);
     if (!s) {
         printf("[PCC] SDL_GetWindowSurface failed: %s\n", SDL_GetError());
