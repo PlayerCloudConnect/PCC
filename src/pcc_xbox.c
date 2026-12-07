@@ -147,6 +147,39 @@ static CURL *xc_handle_get(void)
     return xc_handle;
 }
 
+/* curl's informational lines and nothing else - the ones it prefixes with a
+ * star: "Trying 20.190.157.1:443...", "Re-using existing connection",
+ * "Closing connection", "SSL connection using TLSv1.3". About twenty lines a
+ * request, against the hundred and fifty of the full trace.
+ *
+ * That size difference is not cosmetic. The full trace was writing those
+ * hundred and fifty lines unbuffered onto /data from inside curl's event
+ * loop, and it cost every request between nine and twenty seconds - a
+ * measurement loud enough to be the thing it was measuring. With it off the
+ * same requests take 300 to 600 milliseconds.
+ *
+ * CURLINFO_TEXT only also means no header ever reaches the log, so the
+ * Authorization line and its bearer token cannot appear on a stream.
+ */
+static int xc_trace(CURL *h, curl_infotype type, char *data, size_t size,
+                    void *user)
+{
+    (void)h;
+    (void)user;
+
+    if (type != CURLINFO_TEXT) {
+        return 0;
+    }
+    while (size > 0 && (data[size - 1] == '\n' || data[size - 1] == '\r')) {
+        size--;
+    }
+    if (size == 0) {
+        return 0;
+    }
+    printf("[xc]   . +%lldms %.*s\n", xc_elapsed_ms(), (int)size, data);
+    return 0;
+}
+
 long xc_http(const char *method, const char *url, const char *ctype,
              const char *body, const char *bearer, XcBuf *out)
 {
@@ -187,12 +220,22 @@ long xc_http(const char *method, const char *url, const char *ctype,
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, err);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "PCC/1.5 (PS5 homebrew)");
-#ifdef PCC_CURL_TRACE
-    /* curl's own account of a request, which is what finally explained the
-     * native app's sign-in failure: a refused fcntl reported as
-     * "getaddrinfo() thread failed to start". main.c enables the trace
-     * feature with curl_global_trace. */
+    /* Room for every host PCC talks to - login, XSTS, user.auth, gssv, the
+     * display catalogue, the streaming endpoint - so curl never has to evict
+     * one to make room. Closing a connection is the expensive operation on
+     * this console: it is what cost two minutes a request before the handle
+     * was kept, and an eviction would reintroduce exactly that, at random,
+     * on whichever request happened to need the slot. */
+    curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 16L);
+    curl_easy_setopt(c, CURLOPT_DEBUGFUNCTION, xc_trace);
     curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
+#ifdef PCC_CURL_TRACE
+    /* The firehose: every read, write and state change. main.c enables the
+     * extra features with curl_global_trace. It is what explained the
+     * original sign-in failure - a refused fcntl reported as "getaddrinfo()
+     * thread failed to start" - and it distorts every timing it touches, so
+     * it is a deliberate build flag and not the default. */
+    curl_easy_setopt(c, CURLOPT_DEBUGFUNCTION, NULL);
 #endif
 
     /* The URL is safe to print: the token, the device code and the refresh
@@ -281,6 +324,12 @@ long xc_gssv(const char *method, const char *url, const char *gstoken,
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, err);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "PCC/1.5 (PS5 homebrew)");
+    curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 16L);
+    curl_easy_setopt(c, CURLOPT_DEBUGFUNCTION, xc_trace);
+    curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
+
+    long long t_in = xc_elapsed_ms();
+    printf("[xc] +%lldms  %s %s\n", t_in, method, url);
 
     CURLcode rc = curl_easy_perform(c);
     long status = 0;
@@ -290,6 +339,11 @@ long xc_gssv(const char *method, const char *url, const char *gstoken,
         printf("  transport error: %s%s%s\n", curl_easy_strerror(rc),
                err[0] ? " - " : "", err[0] ? err : "");
     }
+
+    long long t_out = xc_elapsed_ms();
+    printf("[xc] +%lldms  -> HTTP %ld, request took %lldms\n",
+           t_out, status, t_out - t_in);
+
     curl_slist_free_all(hdrs);
     /* Kept, for the same reason as xc_http: the teardown is the expensive
      * part, and the streaming host is worth staying connected to. */
