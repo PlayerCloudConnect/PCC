@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <time.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,11 +111,50 @@ static long long xc_elapsed_ms(void)
     return now ? now - xc_t0_ms : 0;
 }
 
+/* --- one handle, kept -----------------------------------------------------
+ * Every request here used to build a handle and destroy it again, and the
+ * destroying is what cost the user two minutes per request. The trace ends
+ * each transfer with "Connection #0 to host login.microsoftonline.com:443
+ * left intact": the connection is open and healthy, and curl_easy_cleanup is
+ * what then closes it - a TLS shutdown that waits on the peer. Timed, the
+ * reply was in hand at +9.3s and the code reached the screen at +128.8s,
+ * with the log frozen in between for two minutes on nothing but teardown.
+ *
+ * Keeping the handle also fixes what the trace was complaining about on every
+ * poll - "no cached session for login.microsoftonline.com" - because the
+ * session cache, the DNS cache and the live connections all died with the
+ * handle. curl_easy_reset clears the options and keeps exactly those three,
+ * which is the whole reason to prefer it to a fresh init.
+ *
+ * Shared, because two threads reach this: the sign-in thread and the store's
+ * art worker, which hydrates catalogue names through xc_http. One handle
+ * behind one lock, rather than one per thread, so a connection opened by
+ * either is there for the other - curl keeps several per handle, so the
+ * login, XSTS and streaming hosts can all stay up at once. The two barely
+ * overlap in practice: the catalogue is not fetched until sign-in is done.
+ */
+static CURL *xc_handle;
+static pthread_mutex_t xc_handle_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Call with the lock held. */
+static CURL *xc_handle_get(void)
+{
+    if (xc_handle == NULL) {
+        xc_handle = curl_easy_init();
+    } else {
+        curl_easy_reset(xc_handle);
+    }
+    return xc_handle;
+}
+
 long xc_http(const char *method, const char *url, const char *ctype,
              const char *body, const char *bearer, XcBuf *out)
 {
-    CURL *c = curl_easy_init();
+    pthread_mutex_lock(&xc_handle_lock);
+
+    CURL *c = xc_handle_get();
     if (!c) {
+        pthread_mutex_unlock(&xc_handle_lock);
         return 0;
     }
     struct curl_slist *hdrs = NULL;
@@ -174,15 +214,25 @@ long xc_http(const char *method, const char *url, const char *ctype,
            t_out, status, t_out - t_in);
 
     curl_slist_free_all(hdrs);
-    curl_easy_cleanup(c);
+    /* No cleanup: the handle, its connection and its session cache are kept
+     * for the next request. Measured either side anyway, because an unmeasured
+     * teardown is exactly what hid two minutes the first time. */
+    pthread_mutex_unlock(&xc_handle_lock);
+
+    long long t_shut = xc_elapsed_ms();
+    printf("[xc] +%lldms  handle released, took %lldms\n",
+           t_shut, t_shut - t_out);
     return status;
 }
 
 long xc_gssv(const char *method, const char *url, const char *gstoken,
              const char *body, XcBuf *out)
 {
-    CURL *c = curl_easy_init();
+    pthread_mutex_lock(&xc_handle_lock);
+
+    CURL *c = xc_handle_get();
     if (!c) {
+        pthread_mutex_unlock(&xc_handle_lock);
         return 0;
     }
     struct curl_slist *hdrs = NULL;
@@ -224,7 +274,9 @@ long xc_gssv(const char *method, const char *url, const char *gstoken,
                err[0] ? " - " : "", err[0] ? err : "");
     }
     curl_slist_free_all(hdrs);
-    curl_easy_cleanup(c);
+    /* Kept, for the same reason as xc_http: the teardown is the expensive
+     * part, and the streaming host is worth staying connected to. */
+    pthread_mutex_unlock(&xc_handle_lock);
     return status;
 }
 
@@ -455,7 +507,8 @@ static int msa_device_code(char *access, size_t accesssz,
                (unsigned long)b.len);
         printf("[%s] parsing response\n", tag);
         struct json_object *j = b.data ? json_tokener_parse(b.data) : NULL;
-        printf("[%s] parsed -> %p\n", tag, (void *)j);
+        printf("[%s] +%lldms  parsed -> %p\n", tag, xc_elapsed_ms(),
+               (void *)j);
         if (st != 200 || !j) {
             printf("[%s] RESULT: device code request failed, HTTP %ld\n", tag, st);
             if (b.data) {
@@ -480,7 +533,7 @@ static int msa_device_code(char *access, size_t accesssz,
         }
         printf("[%s] reading device_code\n", tag);
         xc_jstr(j, "device_code", device_code, sizeof device_code);
-        printf("[%s] device_code read\n", tag);
+        printf("[%s] +%lldms  device_code read\n", tag, xc_elapsed_ms());
         interval = xc_jint(j, "interval", 5);
         expires = xc_jint(j, "expires_in", 900);
 
@@ -492,6 +545,16 @@ static int msa_device_code(char *access, size_t accesssz,
         printf("[%s] waiting up to %d seconds (device code %zu chars)...\n\n",
                tag, expires, strlen(device_code));
 
+        /* Four timestamps bracket this block because 119 seconds went missing
+         * inside it, between a response that curl had already delivered and a
+         * callback that only takes a mutex and copies strings. The candidates
+         * are the json parse, the string reads, the printfs themselves - this
+         * stdout is unbuffered onto /data, so every line is a write syscall -
+         * and contention for the view mutex with the render loop. Each one
+         * gets its own boundary so the next run names it instead of
+         * shortlisting it. */
+        printf("[%s] +%lldms  banner printed, handing to the screen\n",
+               tag, xc_elapsed_ms());
         if (cb) {
             cb(cbuser, XC_STAGE_CODE, user_code,
                verify_full[0] ? verify_full : verify, verify);

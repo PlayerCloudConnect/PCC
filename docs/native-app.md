@@ -423,3 +423,61 @@ The full run, every part passing.
 --- part 2 (SDL) -> 0
 --- done: raw=0 inp=0 alloc=0 sdl=0
 ```
+
+## curl_easy_cleanup costs two minutes a request
+
+Xbox Cloud sign-in worked and took over three minutes to show a code. It was
+not the network, and it was not the device-code flow.
+
+Microsoft's `Date` headers were the only clock in the trace: one second of
+resolution, and blind to everything on this side of the wire. Two of them 137
+seconds apart, with nothing between but a five-second wait and a three-second
+request, was as far as that evidence went. So: a monotonic clock, zeroed at
+sign-in, printed either side of every call in `pcc_xbox.c` that can block.
+
+One run answered it.
+
+```
+[PCC] +0ms      sign-in begins
+[xc]  +55ms     POST .../oauth2/v2.0/devicecode
+[xc]  +9320ms   -> HTTP 200, request took 9265ms
+[PCC] +128800ms code handed to the screen
+[PCC]           asked 5s, slept 5000ms in 1 pass
+```
+
+119 seconds between a response curl had already delivered and a callback that
+takes a mutex and copies four strings. Sampling the log live over websrv
+showed it frozen at the `+9320ms` line for 104 seconds, then moving on - and
+freezing again after the next response. The statement after that `printf` is
+`curl_easy_cleanup`.
+
+Every request built a handle and destroyed it. The trace ends each transfer
+with `Connection #0 to host login.microsoftonline.com:443 left intact`, so the
+connection is open and healthy at that point, and cleanup is what closes it: a
+TLS shutdown that waits on the peer. Something in that wait does not come back
+quickly as a title.
+
+Two things ruled out on the way, both worth recording because both were
+plausible:
+
+- **`nanosleep` is honest here.** `asked 5s, slept 5000ms in 1 pass`. The
+  worry was that the kernel might not write the remaining time back into
+  `rmtp`, which would make every pass sleep the full interval again and the
+  pass count the multiplier. It does write it back. This was the last suspect
+  in the `-lkernel` / `-lkernel_web` family after `access`, `pipe2`,
+  `fcntl(F_SETFD)` and `sleep`.
+- **json-c and the interposed `vasprintf` are not involved**, despite
+  `libjson-c.a` being what references it. Parsing 1303 bytes is immediate.
+
+The fix is to stop destroying the handle. One `CURL *` behind one mutex,
+`curl_easy_reset` between requests instead of init/cleanup. `curl_easy_reset`
+clears the options and keeps precisely the three things that were dying with
+the handle: live connections, the TLS session cache and the DNS cache - which
+is also why the trace complained `no cached session for
+login.microsoftonline.com` on every single poll, and why each one re-parsed a
+167 KB, 112-certificate bundle from scratch.
+
+Shared rather than per-thread because two threads reach it, the sign-in thread
+and the store's art worker, and one handle means a connection either opens is
+there for the other. `pcc_img.c` had the same per-call init/cleanup for box
+art - tens of images from one CDN host - and got the same treatment.

@@ -1,6 +1,7 @@
 /* PCC — see pcc_img.h. */
 #include "pcc_img.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -154,8 +155,25 @@ SDL_Surface *pcc_img_fetch(const char *url, int w, int h)
         return NULL;
     }
 
-    CURL *c = curl_easy_init();
+    /* The same handle every time, for the same reason as pcc_xbox.c: timed on
+     * the console, curl_easy_cleanup spent around two minutes closing a
+     * connection the trace had just reported "left intact". Box art is tens of
+     * images from one CDN host, so a kept connection and a kept TLS session is
+     * most of the work saved - and the 112-certificate bundle is parsed once
+     * rather than once per tile. Locked because this is reached only from the
+     * art worker today, and a shared handle must not depend on that. */
+    static CURL *img_handle;
+    static pthread_mutex_t img_handle_lock = PTHREAD_MUTEX_INITIALIZER;
+
+    pthread_mutex_lock(&img_handle_lock);
+    if (img_handle == NULL) {
+        img_handle = curl_easy_init();
+    } else {
+        curl_easy_reset(img_handle);
+    }
+    CURL *c = img_handle;
     if (!c) {
+        pthread_mutex_unlock(&img_handle_lock);
         return NULL;
     }
     Fetch f = { NULL, 0 };
@@ -176,7 +194,7 @@ SDL_Surface *pcc_img_fetch(const char *url, int w, int h)
     if (rc == CURLE_OK) {
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
     }
-    curl_easy_cleanup(c);
+    pthread_mutex_unlock(&img_handle_lock);
 
     SDL_Surface *s = NULL;
     if (rc == CURLE_OK && status == 200) {
