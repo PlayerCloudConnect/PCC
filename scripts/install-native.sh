@@ -91,15 +91,21 @@ make -C "$ROOT/tools/pccstage" TITLEID=PPSA99777 >/dev/null
 
 [ "$fail" = 0 ] || exit 1
 
-# Old traces deleted, every time. A log that was not written by the run you
-# just did is worse than no log: a stale one sent this chase after the image
-# decoder while the real fault was somewhere nothing logged at all. These
-# files are only created by PCC, so deleting them costs nothing.
-say "clearing old traces"
-curl -sS -Q "MTRW" "ftp://${PS5_HOST}:2121/" -o /dev/null 2>/dev/null || true
-for f in /data/pcc-boot.log /user/data/pcc-boot.log          /data/pcc-diag.log /user/data/pcc-diag.log          /data/pcc-stdout.log /user/data/pcc-stdout.log; do
-    curl -sS -Q "DELE $f" "ftp://${PS5_HOST}:2121/" -o /dev/null 2>/dev/null || true
-done
+# Traces are NOT deleted here, and that is deliberate.
+#
+# This used to delete them on every install, to stop a stale log being read as
+# if it belonged to the run you just did - which had already caused two wrong
+# diagnoses. But deleting them while PCC is RUNNING unlinks files the process
+# still has open, so it carries on writing to an inode nothing can reach and
+# that session's output is lost for good. That happened: an install went out
+# mid-session and took the log of a successful sign-in with it.
+#
+# It was never needed anyway. PCC truncates both logs itself at startup -
+# redirect_stdio opens the stdout log O_TRUNC, and boot_log does the same -
+# so every launch already begins with a clean slate, whether or not anything
+# was installed. The guard above, which refuses to install a binary older
+# than the sources, is what actually prevents reading a log from the wrong
+# build.
 
 say "done - the tile should be on the home screen"
 echo "   PCC writes its own boot trace; read it with:"

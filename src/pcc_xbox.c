@@ -17,12 +17,12 @@
 #include "pcc_xbox.h"
 
 #include <errno.h>
+#include <time.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <curl/curl.h>
@@ -71,6 +71,45 @@ void xc_buf_free(XcBuf *b)
     b->len = 0;
 }
 
+/* --- timing ---------------------------------------------------------------
+ * "It took at least three minutes to get the code" is a report, not a
+ * measurement, and the only clock in the trace so far was the Date header on
+ * Microsoft's replies: one-second resolution, and blind to everything that
+ * happens on this side of the wire. Two Date headers 137 seconds apart, with
+ * nothing between them but a five-second wait and a three-second request, is
+ * as far as that evidence goes.
+ *
+ * So: a monotonic clock, zeroed when the sign-in starts, printed either side
+ * of every call in here that can block. clock_gettime is the call SDL's own
+ * timer uses, but it is also exactly the shape of call that a title gets
+ * differently from a payload, so a failure degrades to zeroes rather than
+ * taking the sign-in down with it - and a run of +0ms is itself the answer to
+ * a different question.
+ */
+static long long xc_t0_ms;
+
+static long long xc_now_ms(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (long long)ts.tv_sec * 1000 + (long long)(ts.tv_nsec / 1000000);
+}
+
+static void xc_clock_start(void)
+{
+    xc_t0_ms = xc_now_ms();
+}
+
+static long long xc_elapsed_ms(void)
+{
+    long long now = xc_now_ms();
+
+    return now ? now - xc_t0_ms : 0;
+}
+
 long xc_http(const char *method, const char *url, const char *ctype,
              const char *body, const char *bearer, XcBuf *out)
 {
@@ -116,6 +155,11 @@ long xc_http(const char *method, const char *url, const char *ctype,
     curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
 #endif
 
+    /* The URL is safe to print: the token, the device code and the refresh
+     * token all travel in the body, which is never logged. */
+    long long t_in = xc_elapsed_ms();
+    printf("[xc] +%lldms  %s %s\n", t_in, method, url);
+
     CURLcode rc = curl_easy_perform(c);
     long status = 0;
     if (rc == CURLE_OK) {
@@ -124,6 +168,11 @@ long xc_http(const char *method, const char *url, const char *ctype,
         printf("  transport error: %s%s%s\n", curl_easy_strerror(rc),
                err[0] ? " - " : "", err[0] ? err : "");
     }
+
+    long long t_out = xc_elapsed_ms();
+    printf("[xc] +%lldms  -> HTTP %ld, request took %lldms\n",
+           t_out, status, t_out - t_in);
+
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(c);
     return status;
@@ -333,6 +382,51 @@ static int msa_refresh(const char *refresh, const char *scope_form,
 }
 
 /* The device-code flow. Prints the code and waits for the user. */
+/* Wait, built on nanosleep rather than sleep().
+ *
+ * sleep() comes from libkernel, and the native app links -lkernel where the
+ * websrv payload links -lkernel_web - the same split that made access()
+ * report a readable file as missing. The device-code poll below begins with a
+ * wait, so if that wait never returns the loop never polls: the code stays on
+ * screen for ever and the sign-in it is waiting for has already happened.
+ * That is the symptom this was found on.
+ *
+ * nanosleep is the same family of call but it is the one SDL_Delay uses, and
+ * PCC's intro runs 85 frames at 60 fps through it, so this console honours
+ * it. Interrupted waits are resumed with the remaining time rather than cut
+ * short, which sleep() callers are entitled to assume.
+ */
+static void xc_wait(int seconds, const char *tag)
+{
+    struct timespec left;
+
+    if (seconds <= 0) {
+        return;
+    }
+    left.tv_sec = seconds;
+    left.tv_nsec = 0;
+
+    /* Counted, because a wait that is resumed on every interrupt is only
+     * correct if the kernel really does write the remaining time back into
+     * `left`. If it does not, each pass sleeps the full interval again and the
+     * loop count is the multiplier on the delay. */
+    long long t_in = xc_elapsed_ms();
+    int passes = 0;
+
+    while (nanosleep(&left, &left) != 0) {
+        passes++;
+        if (errno != EINTR) {
+            printf("[%s]   wait failed after %dms, errno=%d\n",
+                   tag, (int)(xc_elapsed_ms() - t_in), errno);
+            return;
+        }
+    }
+
+    long long t_out = xc_elapsed_ms();
+    printf("[%s]   asked %ds, slept %lldms in %d pass%s\n",
+           tag, seconds, t_out - t_in, passes + 1, passes ? "es" : "");
+}
+
 static int msa_device_code(char *access, size_t accesssz,
                            char *refresh, size_t refreshsz, const char *tag,
                            XcProgress cb, void *cbuser)
@@ -350,7 +444,18 @@ static int msa_device_code(char *access, size_t accesssz,
         XcBuf b = { 0 };
         long st = xc_http("POST", DEVICECODE_URL,
                           "application/x-www-form-urlencoded", body, NULL, &b);
+        /* Traced step by step: the request itself succeeds - curl reports
+         * HTTP 200 and 1303 body bytes delivered - and then PCC says nothing
+         * more and the screen sits on "signing in". So the fault is in here,
+         * after the transfer, and json-c is the first thing touched.
+         *
+         * json-c also matters because libjson-c.a is what references
+         * vasprintf, which this build interposes (native/support.c). */
+        printf("[%s] response: HTTP %ld, %lu bytes\n", tag, st,
+               (unsigned long)b.len);
+        printf("[%s] parsing response\n", tag);
         struct json_object *j = b.data ? json_tokener_parse(b.data) : NULL;
+        printf("[%s] parsed -> %p\n", tag, (void *)j);
         if (st != 200 || !j) {
             printf("[%s] RESULT: device code request failed, HTTP %ld\n", tag, st);
             if (b.data) {
@@ -361,7 +466,9 @@ static int msa_device_code(char *access, size_t accesssz,
             return 0;
         }
         char user_code[64], verify[256], verify_full[512];
+        printf("[%s] reading user_code\n", tag);
         xc_jstr(j, "user_code", user_code, sizeof user_code);
+        printf("[%s] user_code read\n", tag);
         if (!xc_jstr(j, "verification_uri", verify, sizeof verify)) {
             snprintf(verify, sizeof verify, "https://www.microsoft.com/link");
         }
@@ -371,7 +478,9 @@ static int msa_device_code(char *access, size_t accesssz,
                      sizeof verify_full)) {
             verify_full[0] = '\0';
         }
+        printf("[%s] reading device_code\n", tag);
         xc_jstr(j, "device_code", device_code, sizeof device_code);
+        printf("[%s] device_code read\n", tag);
         interval = xc_jint(j, "interval", 5);
         expires = xc_jint(j, "expires_in", 900);
 
@@ -387,6 +496,10 @@ static int msa_device_code(char *access, size_t accesssz,
             cb(cbuser, XC_STAGE_CODE, user_code,
                verify_full[0] ? verify_full : verify, verify);
         }
+        /* The moment the screen has everything it needs. Anything the user
+         * waited for after this is the drawing, not the sign-in. */
+        printf("[%s] +%lldms  code handed to the screen\n",
+               tag, xc_elapsed_ms());
 
         json_object_put(j);
         xc_buf_free(&b);
@@ -394,8 +507,10 @@ static int msa_device_code(char *access, size_t accesssz,
 
     int waited = 0;
     while (waited < expires) {
-        sleep(interval);
+        printf("[%s]   waiting %ds before the next poll\n", tag, interval);
+        xc_wait(interval, tag);
         waited += interval;
+        printf("[%s]   polling for the token (%ds elapsed)\n", tag, waited);
 
         static char body[8192];
         snprintf(body, sizeof body,
@@ -490,6 +605,8 @@ int xc_auth_signin(XcAuth *a, const char *tag)
 int xc_auth_signin_cb(XcAuth *a, const char *tag, XcProgress cb, void *cbuser)
 {
     memset(a, 0, sizeof *a);
+    xc_clock_start();
+    printf("[%s] +0ms  sign-in begins\n", tag);
     if (cb) {
         cb(cbuser, XC_STAGE_START, NULL, NULL, NULL);
     }
