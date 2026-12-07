@@ -67,7 +67,11 @@ say() { printf '\n== %s\n' "$*"; }
 # must - a call the payload must never make, because there it would be aimed
 # at the SceSysCore process websrv hijacked.
 NATIVE_BUILD=build/native-obj
-MAKEARGS=(BUILD="$NATIVE_BUILD" PCC_EXTRA_CFLAGS=-DPCC_NATIVE_APP=1)
+# PCC_NATIVE_EXTRA_CFLAGS lets a diagnostic build turn one thing off without
+# editing sources, e.g.
+#   PCC_NATIVE_EXTRA_CFLAGS=-DPCC_STEAM_NO_HID=1 scripts/build-native.sh
+MAKEARGS=(BUILD="$NATIVE_BUILD"
+          PCC_EXTRA_CFLAGS="-DPCC_NATIVE_APP=1 ${PCC_NATIVE_EXTRA_CFLAGS:-}")
 
 say "compiling PCC ($VERSION) for the native target"
 make -C "$ROOT" "${MAKEARGS[@]}" objs
@@ -80,9 +84,9 @@ cc() { PS5_PAYLOAD_SDK="$SDK" PS5_CLANG="$SDK/bin/clang" sh "$TOOLING/tooling/pr
 say "compiling the native CRT and heap"
 cc -std=c++20 -O2 -fno-exceptions -fno-rtti -c "$NATIVE/app_crt.cpp" -o "$OUT/app_crt.o"
 cc -std=c++20 -O2 -fno-exceptions -fno-rtti -c "$NATIVE/app_cpp_runtime.cpp" -o "$OUT/app_cpp_runtime.o"
-cc -std=gnu11 -O2 -Wall -c "$ROOT/native/support.c" -o "$OUT/support.o"
+cc -std=gnu11 -O2 -Wall ${PCC_NATIVE_EXTRA_CFLAGS:-} -c "$ROOT/native/support.c" -o "$OUT/support.o"
 # No -Wall: vendor/dlmalloc/malloc.c is included unmodified and warns here.
-cc -std=gnu11 -O2 -I"$ROOT/native" -c "$ROOT/native/pcc_heap.c" -o "$OUT/pcc_heap.o"
+cc -std=gnu11 -O2 -I"$ROOT/native" ${PCC_NATIVE_EXTRA_CFLAGS:-} -c "$ROOT/native/pcc_heap.c" -o "$OUT/pcc_heap.o"
 
 # ---- the link ------------------------------------------------------------
 # PCC's library list comes from the Makefile, so there is one definition of

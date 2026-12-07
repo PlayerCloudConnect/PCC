@@ -31,6 +31,12 @@ static const char *const DIAG_PATHS[] = {
 
 /* Kept small on purpose: this is the tail of what happened, not a history.
  * Truncating when it grows past this means a fetch is never a download. */
+/* Kept small on purpose: this is the tail of what happened, not a history.
+ * Truncating when it grows past this means a fetch is never a download.
+ *
+ * Raise it to about half a megabyte if ihslib's Debug or Verbose levels are
+ * ever turned back on in pcc_steam.c - those are per-packet and will cycle
+ * this cap several times in one session, losing the part you wanted. */
 #define DIAG_MAX 32768
 
 void pcc_diag(const char *tag, const char *fmt, ...)

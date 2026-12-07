@@ -41,7 +41,27 @@ static void steam_log(IHS_LogLevel level, const char *tag, const char *message)
     printf("[ihs:%s] %s: %s\n", IHS_LogLevelName(level), tag ? tag : "-",
            message ? message : "");
 
-    /* Fatal, Error and Warn are the useful ones; Info and below are chatter. */
+    /* Into the trace as well, Warn and above.
+     *
+     * This used to go only to printf, which a title has no stdout for, so
+     * ihslib's account of a failing session was thrown away entirely. Warn
+     * and above is cheap and is what explains a session that will not start.
+     *
+     * Info, Debug and Verbose are deliberately NOT here, and the reason is
+     * worth keeping: they are what diagnosed the handshake-window bug, and
+     * Verbose in particular is where ihslib logs the RemoteHID message that
+     * turned out to be the cause - excluding it once made a sent packet look
+     * like a missing packet id. If a session ever misbehaves again, widen
+     * this first, before theorising. Verbose is per-packet, so raise
+     * DIAG_MAX in pcc_diag.c to match.
+     */
+    if (level <= IHS_LogLevelWarn) {
+        pcc_diag("ihs", "%s %s: %s", IHS_LogLevelName(level),
+                 tag ? tag : "-", message ? message : "");
+    }
+
+    /* The on-screen log keeps Fatal, Error and Warn; Info and below would
+     * push the useful lines off a twelve-line view. */
     if (!g_log_target || level > IHS_LogLevelWarn) {
         return;
     }
@@ -87,6 +107,7 @@ static int identity_load(PccSteam *st)
      * served over HTTP by websrv, which publishes all of /data/homebrew. */
     pcc_secret_migrate_file(STEAM_PATH, "steam");
 
+    pcc_diag("steam", "identity: migrate done, reading store");
     SteamFile sf;
     if (pcc_secret_read("steam", &sf, sizeof sf) != (long)sizeof sf
         || sf.magic != STEAM_MAGIC || sf.version != STEAM_VER) {
@@ -214,23 +235,36 @@ int pcc_steam_init(PccSteam *st, ChiakiLog *log, char *status, int status_sz)
     memset(st, 0, sizeof *st);
     st->log = log;
 
+    /* Traced per stage. Selecting Steam crashed PCC as a native title with
+     * nothing in any log, because this path said nothing at all until a
+     * stream was already running - and as a title the first thing it does,
+     * reading its identity out of a folder mounted read-only, is also the
+     * first thing that cannot work. */
+    pcc_diag("steam", "init: identity_load from %s", STEAM_PATH);
     if (identity_load(st) != 0) {
+        pcc_diag("steam", "identity: none stored, creating");
         identity_create(st);
+        pcc_diag("steam", "identity: created, saving");
         if (identity_save(st) != 0) {
             printf("[PCC] steam: could not write %s - hosts will need pairing "
                    "again next time\n", STEAM_PATH);
         }
     }
+    pcc_diag("steam", "init: identity settled");
     snprintf(st->device_name, sizeof st->device_name, "PCC on PS5");
 
+    pcc_diag("steam", "init: IHS_Init");
     IHS_Init();
+    pcc_diag("steam", "init: IHS_Init returned");
 
     st->config.deviceId = st->device_id;
     st->config.secretKey = st->secret;
     st->config.deviceName = st->device_name;
 
     g_log_target = st;
+    pcc_diag("steam", "init: IHS_ClientCreate");
     st->client = IHS_ClientCreate(&st->config);
+    pcc_diag("steam", "init: client=%p", (void *)st->client);
     if (st->client) {
         IHS_ClientSetLogFunction(st->client, steam_log);
     }
@@ -253,6 +287,7 @@ int pcc_steam_init(PccSteam *st, ChiakiLog *log, char *status, int status_sz)
     st->cb_stream.failed = on_stream_failed;
     IHS_ClientSetStreamingCallbacks(st->client, &st->cb_stream, st);
 
+    pcc_diag("steam", "init: callbacks set, ready");
     snprintf(status, status_sz, "Steam ready");
     return 0;
 }
@@ -440,6 +475,10 @@ typedef struct steam_ctx {
     volatile int connected;
     volatile int finished;
     long submitted;
+    /* Attached in sess_connected, not before the session starts. See the
+     * comment there. */
+    IHS_HIDProvider *hid;
+    IHS_Session *session;
 } SteamCtx;
 
 static void steam_frame_available(ChiakiFfmpegDecoder *decoder, void *user)
@@ -470,17 +509,61 @@ static void sess_configuring(IHS_Session *session, IHS_SessionConfig *config, vo
      * console decodes in software. If Steam HEVC is worth having later it
      * wants a setting of its own and a fallback, not a flag borrowed from
      * another backend. */
+    pcc_diag("steam", "session: CONFIGURING - audio=on hevc=off");
     config->enableHevc = false;
 }
 
 static void sess_connected(IHS_Session *session, void *context)
 {
-    (void)session;
-    ((SteamCtx *)context)->connected = 1;
+    SteamCtx *c = context;
+
+    pcc_diag("steam", "session: CONNECTED");
+    c->connected = 1;
+
+    /* The controller is advertised HERE, after the handshake, and not before
+     * the session starts.
+     *
+     * WHY, because this looks like a pointless delay and is not. Attaching
+     * the provider up front made Steam drop every session on this console as
+     * a native app, with video and audio never starting. ihslib's own verbose
+     * log said why: SDL delivers SDL_JOYDEVICEADDED for the already-connected
+     * pad just after the session begins, that fires
+     * IHS_SessionHIDNotifyDeviceChange, and the RemoteHID control message
+     * goes out immediately behind the ClientHandshake -
+     *
+     *     Send ClientHandshake, id=0   -> queued for retransmit
+     *     Send RemoteHID,       id=1   -> ACKed, cancelled
+     *     Send AuthenticationRequest, id=2 -> ACKed
+     *     Send NegotiationSetConfig,  id=3 -> ACKed
+     *     ... id=0 retransmitting, count 1, 2, 3, 4 ...
+     *
+     * The handshake's ACK is the only one that never arrives, so the session
+     * retransmits it until it gives up, while everything sent after it is
+     * acknowledged. That is a defect in ihslib's retransmission bookkeeping
+     * and not something PCC can fix from here; what PCC can do is not put a
+     * packet in that window.
+     *
+     * Delaying it is also just more correct. ihslib gates the HID message on
+     * IHS_SessionInputEnabled, which the server sets during negotiation, so
+     * sending it during the handshake was speaking before being asked.
+     *
+     * It works as a websrv payload because the payload reaches this point
+     * with the pad's added-event long since drained, so nothing lands in the
+     * handshake window. Same code, different timing. */
+    if (c->hid) {
+        IHS_SessionHIDAddProvider(session, c->hid);
+        c->hid = NULL;
+        pcc_diag("steam", "session: HID provider attached after handshake");
+        if (!IHS_SessionHIDNotifyDeviceChange(session)) {
+            pcc_diag("steam", "session: device list not sent (input disabled?)");
+        }
+    }
 }
 
 static void sess_disconnected(IHS_Session *session, void *context)
 {
+    pcc_diag("steam", "session: DISCONNECTED");
+
     (void)session;
     ((SteamCtx *)context)->finished = 1;
 }
@@ -677,6 +760,7 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
     ctx.owner = st;
     pcc_steam_log_clear(st);
 
+    pcc_diag("steam", "stream: creating session");
     IHS_Session *session = IHS_SessionCreate(&st->config, &st->session_info);
     if (!session) {
         snprintf(status, status_sz, "Steam session could not be created");
@@ -714,12 +798,16 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
 
     /* The input channel carries keyboard, mouse and touch only; a pad goes up
      * as HID reports through a provider. */
+    pcc_diag("steam", "stream: callbacks set, adding HID provider");
+    /* Created and OWNED here; attached to the session in sess_connected,
+     * after the handshake. ctx.hid is the hand-off and is cleared once
+     * attached, while this local keeps ownership for the teardown below. */
     IHS_HIDProvider *hid = IHS_HIDProviderSDLCreateManaged();
-    if (hid) {
-        IHS_SessionHIDAddProvider(session, hid);
-    } else {
+    if (!hid) {
+        pcc_diag("steam", "stream: no HID provider - the pad will not reach the PC");
         printf("[PCC] steam: no HID provider - the pad will not reach the PC\n");
     }
+    ctx.hid = hid;
 
     PccVideo vid;
     pcc_video_init(&vid, PCC_SCR_W, PCC_SCR_H);
@@ -754,8 +842,41 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
             if (e.type == SDL_QUIT) {
                 quit = 1;
             }
-            /* The provider is push-based: pad state reaches Steam from here. */
-            if (hid) {
+            /* The provider is push-based: pad state reaches Steam from here -
+             * but NOT until the session is connected.
+             *
+             * This gate is the whole fix for "Steam connects and then drops
+             * with no video or audio" on this console. Forwarding SDL events
+             * here before the handshake completes makes ihslib send a
+             * RemoteHID control message - and it sends one even with no
+             * provider attached, an empty device list, measured:
+             *
+             *     HID: Start enumerate device. Number of providers: 0
+             *     Control: Send control message: k_EStreamControlRemoteHID, id=1
+             *
+             * That packet goes out immediately behind the ClientHandshake,
+             * and from then on the handshake's ACK never arrives while every
+             * later packet is acknowledged normally:
+             *
+             *     id=0 ClientHandshake       -> retransmit 1, 2, 3, 4 ... dead
+             *     id=1 RemoteHID             -> ACKed
+             *     id=2 AuthenticationRequest -> ACKed
+             *     id=3 NegotiationSetConfig  -> ACKed
+             *
+             * The session then gives up having never started media. The lost
+             * ACK is a defect in ihslib's retransmission bookkeeping, not
+             * something PCC can fix from here; keeping the handshake window
+             * clear is.
+             *
+             * It never showed as a websrv payload because SDL has long since
+             * delivered the pad's added-event by the time a session starts
+             * there. Same code, different timing.
+             *
+             * Nothing is lost by waiting: ihslib gates the HID message on
+             * IHS_SessionInputEnabled, which the server only sets during
+             * negotiation, and sess_connected attaches the provider and asks
+             * for a device-list notify at that point. */
+            if (hid && ctx.connected) {
                 IHS_HIDHandleSDLEvent(session, &e);
             }
         }

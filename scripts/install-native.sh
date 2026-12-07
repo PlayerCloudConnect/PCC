@@ -29,6 +29,20 @@ APP="$ROOT/dist/$TITLEID"
 [ -f "$APP/eboot.bin" ] || { echo "no $APP/eboot.bin - run scripts/build-native.sh" >&2; exit 2; }
 [ -f "$APP/sce_module/libc.prx" ] || { echo "no libc.prx in $APP" >&2; exit 2; }
 
+# Refuse to install something older than the sources.
+#
+# This has gone wrong three times in one day: a build failed, the install step
+# ran anyway because it was a separate command, and a console launch was spent
+# on the previous binary. The log then describes code that is not the code you
+# just wrote, which is worse than no log - it sent one diagnosis after the
+# image decoder and another after a phantom packet id.
+newest=$(find "$ROOT/src" "$ROOT/native" -type f \( -name '*.c' -o -name '*.h'          -o -name '*.cpp' \) -newer "$APP/eboot.bin" -print -quit 2>/dev/null || true)
+if [ -n "$newest" ]; then
+    echo "REFUSING: $newest is newer than $APP/eboot.bin" >&2
+    echo "The build did not run, or it failed. Build first, then install." >&2
+    exit 1
+fi
+
 say() { printf '\n== %s\n' "$*"; }
 
 say "pushing the body to /data/homebrew/$TITLEID ($(du -sh "$APP" | cut -f1))"
@@ -76,6 +90,16 @@ rm -f "$ROOT/tools/pccstage/pccstage.elf"
 make -C "$ROOT/tools/pccstage" TITLEID=PPSA99777 >/dev/null
 
 [ "$fail" = 0 ] || exit 1
+
+# Old traces deleted, every time. A log that was not written by the run you
+# just did is worse than no log: a stale one sent this chase after the image
+# decoder while the real fault was somewhere nothing logged at all. These
+# files are only created by PCC, so deleting them costs nothing.
+say "clearing old traces"
+curl -sS -Q "MTRW" "ftp://${PS5_HOST}:2121/" -o /dev/null 2>/dev/null || true
+for f in /data/pcc-boot.log /user/data/pcc-boot.log          /data/pcc-diag.log /user/data/pcc-diag.log          /data/pcc-stdout.log /user/data/pcc-stdout.log; do
+    curl -sS -Q "DELE $f" "ftp://${PS5_HOST}:2121/" -o /dev/null 2>/dev/null || true
+done
 
 say "done - the tile should be on the home screen"
 echo "   PCC writes its own boot trace; read it with:"

@@ -171,11 +171,11 @@ QR_OBJ := $(BUILD)/qrcodegen.o
 all: $(ELF)
 
 # PCC sources: our strict flags (-Wall -Werror).
-$(BUILD)/%.o: src/%.c .titleid | $(BUILD)
+$(BUILD)/%.o: src/%.c $(BUILD)/.buildstamp | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # .opp rather than .o so the two rules cannot collide on a name.
-$(BUILD)/%.opp: src/%.cpp .titleid | $(BUILD)
+$(BUILD)/%.opp: src/%.cpp $(BUILD)/.buildstamp | $(BUILD)
 	$(CXX) $(CFLAGS) -std=c++17 $(RTC_INC) -c -o $@ $<
 
 # chiaki's ffmpegdecoder.c: third-party, so drop -Werror (keep warnings visible).
@@ -188,11 +188,18 @@ $(QR_OBJ): $(QR_SRC) | $(BUILD)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-# TITLEID reaches the objects through -DPCC_DIR, so changing it must rebuild
-# them. Without this, `make TITLEID=other` relinks nothing and the binary
-# still reads the previous title's folder.
-.titleid: FORCE
-	@printf '%s' '$(TITLEID)' | cmp -s - $@ || printf '%s' '$(TITLEID)' > $@
+# Anything that reaches the objects through the command line has to
+# invalidate them, and that is more than TITLEID now: PCC_EXTRA_CFLAGS carries
+# -DPCC_NATIVE_APP and the diagnostic switches, and -DPCC_DIR is built from
+# TITLEID. Both go in one stamp.
+#
+# This started as TITLEID alone and the omission bit immediately: a build
+# meant to turn SDL's HID provider back on reused objects compiled with it
+# off, the log said so, and a console launch was spent on the wrong binary.
+# The stamp lives inside $(BUILD) so the payload and native object trees each
+# track their own flags instead of invalidating one another.
+$(BUILD)/.buildstamp: FORCE | $(BUILD)
+	@printf '%s|%s' '$(TITLEID)' '$(PCC_EXTRA_CFLAGS)' | cmp -s - $@ 	    || printf '%s|%s' '$(TITLEID)' '$(PCC_EXTRA_CFLAGS)' > $@
 
 FORCE:
 
@@ -232,7 +239,7 @@ print-%:
 	@echo '$($*)'
 
 clean:
-	rm -f $(ELF) .titleid
+	rm -f $(ELF)
 	rm -rf dist $(BUILD)
 
 # The generated .d files, pulled in if they exist. Wildcard rather than a

@@ -34,6 +34,8 @@
 #include "pcc_regist.h"
 #include "pcc_session.h"
 #include "pcc_secret.h"
+#include <curl/curl.h>
+
 #include "pcc_settings.h"
 #include "pcc_home.h"
 #include "pcc_intro.h"
@@ -85,6 +87,87 @@ int sceKernelSendNotificationRequest(int, notify_request_t *, size_t, int);
  * too. Reopened and appended per line, so a crash still leaves what came
  * before it. Under websrv the printfs are visible and this is harmless.
  */
+#ifdef PCC_NATIVE_APP
+/* Give stdout somewhere to go, because a title has nowhere.
+ *
+ * PCC and its libraries say a great deal through printf - 54 lines in
+ * pcc_xbox.c alone, and the whole of ihslib's log function - and as a websrv
+ * payload that lands in a terminal where it can be read. A title has no
+ * stdout at all, so every one of those lines went nowhere, and diagnosing
+ * anything meant adding pcc_diag calls one at a time at console-launch
+ * prices. Most of a long day went that way.
+ *
+ * One redirect makes the lot readable. Unbuffered on purpose: line buffering
+ * loses the tail exactly when it matters, which is when something has just
+ * crashed.
+ *
+ * Native build only. The payload's stdout already works and must keep
+ * working - redirecting it would take the output away from whoever launched
+ * it.
+ */
+static void
+redirect_stdio(void)
+{
+    static const char *const paths[] = {
+        "/data/pcc-stdout.log",
+        "/user/data/pcc-stdout.log",
+        NULL
+    };
+    int i;
+
+    for (i = 0; paths[i] != NULL; i++) {
+        /* Truncate once, then BOTH streams in append mode.
+         *
+         * Three versions of this were wrong, each in its own way, and the
+         * reasons are worth keeping because they are all about a platform
+         * where stdout was never wired up to begin with:
+         *
+         *   open + dup2(fd, 1/2): created the file and wrote nothing. A
+         *   title's stdout is not connected, libc's first writes fail, the
+         *   FILE's error flag sticks, and every printf after that is a no-op
+         *   regardless of which descriptor it points at.
+         *
+         *   freopen stdout "w" + dup2(STDOUT_FILENO, 2): lost all of curl's
+         *   output, because freopen does not promise stdout's new descriptor
+         *   is fd 1, so this duplicated something stale onto fd 2.
+         *
+         *   freopen stdout "w" + dup2(fileno(stdout), 2): lost it again.
+         *   stderr's FILE is not necessarily associated with descriptor 2 on
+         *   this libc, so changing fd 2 does not change where stderr writes.
+         *   Only freopen re-associates a FILE.
+         *
+         *   freopen both, stdout "w" and stderr "a": each stream then had its
+         *   OWN file offset. stdout wrote forward from zero while stderr
+         *   appended at the end and they overwrote each other - which ate
+         *   PCC's own RESULT line, the one that says what happened.
+         *
+         * So: truncate the file once by hand, then freopen both streams in
+         * append mode. O_APPEND means every write goes to the current end of
+         * file whichever stream it came from, so the two interleave correctly
+         * and neither can overwrite the other. */
+        {
+            int t = open(paths[i], O_WRONLY | O_CREAT | O_TRUNC, 0777);
+            if (t >= 0) {
+                close(t);
+            }
+        }
+        if (freopen(paths[i], "a", stdout) == NULL) {
+            continue;
+        }
+        clearerr(stdout);
+        setvbuf(stdout, NULL, _IONBF, 0);
+
+        if (freopen(paths[i], "a", stderr) != NULL) {
+            clearerr(stderr);
+            setvbuf(stderr, NULL, _IONBF, 0);
+        }
+
+        printf("[PCC] stdout -> %s\n", paths[i]);
+        return;
+    }
+}
+#endif
+
 static void boot_log(const char *msg)
 {
     /* At runtime the app folder is mounted READ-ONLY, so PCC_DIR is the
@@ -746,7 +829,51 @@ static void settings_build_rows(const PccSettings *set, TTF_Font *f,
 
 int main(void)
 {
+#ifdef PCC_NATIVE_APP
+    /* Before anything that might print. */
+    redirect_stdio();
+#endif
     boot_log("main() reached, v" PCC_VERSION);
+
+    /* curl, initialised ONCE, here, on the main thread, before any other
+     * thread exists.
+     *
+     * PCC never did this, and curl's documentation is blunt about it: without
+     * curl_global_init the library initialises itself lazily on first use,
+     * and that path is not thread-safe. It got away with it as a websrv
+     * payload because something else in the process - libchiaki links curl
+     * too - reached curl first from the main thread.
+     *
+     * As a native app it did not get away with it. Xbox Cloud sign-in runs on
+     * its own SDL thread, so the lazy init happened THERE, and curl's
+     * threaded DNS resolver could not start:
+     *
+     *     transport error: Failed initialization -
+     *                      getaddrinfo() thread failed to start
+     *     RESULT: device code request failed, HTTP 0
+     *
+     * which is CURLE_FAILED_INIT, repeated on all five retries. No packet was
+     * ever sent: not TLS, not the CA bundle, not DNS itself.
+     *
+     * No matching curl_global_cleanup: PCC leaves through
+     * sceSystemServiceLoadExec or _exit, and freeing curl's globals on the
+     * way out of a process that is ending buys nothing. */
+    {
+        CURLcode cres = curl_global_init(CURL_GLOBAL_DEFAULT);
+        if (cres != CURLE_OK) {
+            printf("[PCC] curl_global_init failed: %s\n",
+                   curl_easy_strerror(cres));
+            boot_log("WARNING: curl_global_init failed - no network");
+        } else {
+            boot_log("curl initialised");
+#ifdef PCC_CURL_TRACE
+            /* Diagnostic builds only: curl's own tracing, which turns its
+             * CURL_TRC_* calls into output. Needs CURLOPT_VERBOSE per handle
+             * as well; see pcc_xbox.c. */
+            curl_global_trace("all");
+#endif
+        }
+    }
     if (&pcc_dm_slow != NULL && pcc_dm_slow) {
         boot_log("WARNING: heap is write-combined, not cached - expect ~1 fps");
     }
