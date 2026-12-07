@@ -715,10 +715,51 @@ extern "C" void pcc_xcloud_frame_available(ChiakiFfmpegDecoder *, void *user)
     static_cast<Stream *>(user)->frame_ready = true;
 }
 
+/* libdatachannel and libjuice keep a running account of what they are doing
+ * and PCC was throwing it away. "Failed to gather local ICE candidates" is
+ * libdatachannel's wording for juice_gather_candidates returning an error; the
+ * reason it returned one is in libjuice's own log, one level down, and nobody
+ * was listening. That is the same mistake as reading ihslib at Info and
+ * concluding the RemoteHID message was never sent - it was, at Verbose.
+ *
+ * Debug rather than Verbose: Verbose dumps every STUN packet, and this log is
+ * unbuffered onto /data, where a hundred and fifty lines a request cost curl
+ * nine seconds a call. Gathering is short, but the habit is what bit us.
+ *
+ * To the log only, never through say(): candidate lines carry the console's
+ * own addresses, and say() puts its text on screen.
+ */
+static void rtc_log_start(void)
+{
+    static bool started = false;
+
+    if (started) {
+        return;
+    }
+    started = true;
+
+    rtc::InitLogger(rtc::LogLevel::Debug,
+                    [](rtc::LogLevel lv, std::string msg) {
+        const char *name = "?";
+        switch (lv) {
+        case rtc::LogLevel::Fatal:   name = "fatal"; break;
+        case rtc::LogLevel::Error:   name = "error"; break;
+        case rtc::LogLevel::Warning: name = "warn";  break;
+        case rtc::LogLevel::Info:    name = "info";  break;
+        case rtc::LogLevel::Debug:   name = "debug"; break;
+        case rtc::LogLevel::Verbose: name = "trace"; break;
+        default: break;
+        }
+        std::printf("[rtc:%s] %s\n", name, msg.c_str());
+    });
+}
+
 int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
                       const char *title_id, const PccSettings *set,
                       const PccStreamUi *ui, char *status, int statussz)
 {
+    rtc_log_start();
+
     Session s;
     s.auth = auth;
     Stream str;
