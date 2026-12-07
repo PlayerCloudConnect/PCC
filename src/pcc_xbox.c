@@ -108,6 +108,13 @@ long xc_http(const char *method, const char *url, const char *ctype,
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, err);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "PCC/1.5 (PS5 homebrew)");
+#ifdef PCC_CURL_TRACE
+    /* curl's own account of a request, which is what finally explained the
+     * native app's sign-in failure: a refused fcntl reported as
+     * "getaddrinfo() thread failed to start". main.c enables the trace
+     * feature with curl_global_trace. */
+    curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
+#endif
 
     CURLcode rc = curl_easy_perform(c);
     long status = 0;
@@ -487,7 +494,23 @@ int xc_auth_signin_cb(XcAuth *a, const char *tag, XcProgress cb, void *cbuser)
         cb(cbuser, XC_STAGE_START, NULL, NULL, NULL);
     }
 
-    if (access(XC_CA_BUNDLE, R_OK) != 0) {
+    /* Opened rather than access()ed, and that is not a style preference.
+     *
+     * access() comes from libkernel, and the native app links -lkernel while
+     * the websrv payload links -lkernel_web. They are not the same
+     * implementation: as a title this returned failure for a file sitting
+     * right there, world-readable, 167431 bytes, in the very directory PCC
+     * had already loaded its font and every intro frame from. Xbox Cloud then
+     * reported the bundle missing from a perfectly good install.
+     *
+     * Opening it answers the question actually being asked - can this be read
+     * - with the call PCC relies on everywhere else, and it cannot disagree
+     * with the curl handle that opens the same path moments later. */
+    FILE *ca_probe = fopen(XC_CA_BUNDLE, "rb");
+    if (ca_probe != NULL) {
+        fclose(ca_probe);
+    }
+    if (ca_probe == NULL) {
         printf("[%s] RESULT: %s is missing - deploy PCC 1.5.1 or later first; "
                "without it nothing will verify.\n", tag, XC_CA_BUNDLE);
         if (cb) {

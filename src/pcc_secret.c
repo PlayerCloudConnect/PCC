@@ -1,4 +1,5 @@
 /* PCC — see pcc_secret.h. */
+#include "pcc_diag.h"
 #include "pcc_secret.h"
 
 #include <errno.h>
@@ -30,6 +31,19 @@ int sceKernelGetOpenPsId(uint8_t psid[16]);
 #define LEGACY_MAGIC "PCCSEC01"
 #define MAGIC_LEN  8
 
+/* Whether a path can be opened for reading. Not access(), which on the
+ * native app's libkernel reports readable files as missing; see pcc_xbox.c. */
+static int pcc_file_exists(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+
+    if (f == NULL) {
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
 static int ensure_dir(void)
 {
     if (mkdir(PCC_SECRET_DIR, 0700) == 0 || errno == EEXIST) {
@@ -51,7 +65,10 @@ static int derive_key(const uint8_t salt[SALT_LEN], uint8_t key[KEY_LEN])
 {
     uint8_t psid[16];
     memset(psid, 0, sizeof psid);
+    pcc_diag("secret", "derive_key: asking the console for its id");
     if (sceKernelGetOpenPsId(psid) != 0) {
+        pcc_diag("secret", "derive_key: console id refused - credentials "
+                           "will not be stored");
         printf("[PCC] secret: the console would not identify itself - "
                "refusing to store credentials weakly\n");
         return -1;
@@ -313,7 +330,11 @@ static const char *ALL_SECRETS[] = { "xbox", "steam", "hosts", "npsso" };
 
 void pcc_secret_migrate_all(void)
 {
-    if (access(LEGACY_KEY_PATH, F_OK) != 0) {
+    /* fopen, not access: see the note in pcc_xbox.c. access() comes from
+     * libkernel and the native app's libkernel is not the payload's - it
+     * reports files missing that are not. Here that would quietly skip the
+     * migration this guards. */
+    if (!pcc_file_exists(LEGACY_KEY_PATH)) {
         return;   /* nothing from the old scheme */
     }
 
@@ -324,7 +345,7 @@ void pcc_secret_migrate_all(void)
         const char *name = ALL_SECRETS[i];
         char path[256];
         path_for(name, path, sizeof path);
-        if (access(path, F_OK) != 0) {
+        if (!pcc_file_exists(path)) {
             continue;
         }
         /* Reading an old-format file re-encrypts it, as above. A failure here

@@ -12,6 +12,19 @@
 #define LEGACY_PIN_PATH     PCC_DIR "/pin.txt"
 #define LEGACY_NPSSO_PATH   PCC_DIR "/npsso.txt"
 
+/* Whether a path can be opened for reading. Not access(); see the note at
+ * its former call site below. */
+static int settings_file_exists(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+
+    if (f == NULL) {
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
 void pcc_settings_defaults(PccSettings *s)
 {
     memset(s, 0, sizeof *s);
@@ -88,10 +101,15 @@ void pcc_settings_sweep_legacy(const PccSettings *s)
      * sweep writes nothing, so settings.cfg is not rewritten on every launch
      * and hand edits to it survive. */
     int pending = 0;
-    if (access(LEGACY_ACCOUNT_PATH, F_OK) == 0 && s->account_id[0]) {
+    /* fopen, not access: access() comes from libkernel, and the native app
+     * links -lkernel where the payload links -lkernel_web. They disagree -
+     * as a title access() reports readable files as missing. Here that would
+     * mean a migrated legacy credential file is never deleted and stays
+     * readable on disk, which is the opposite of what this code is for. */
+    if (settings_file_exists(LEGACY_ACCOUNT_PATH) && s->account_id[0]) {
         pending = 1;
     }
-    if (access(LEGACY_NPSSO_PATH, F_OK) == 0 && s->npsso[0]) {
+    if (settings_file_exists(LEGACY_NPSSO_PATH) && s->npsso[0]) {
         pending = 1;
     }
 
