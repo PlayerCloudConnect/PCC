@@ -213,6 +213,23 @@ long xc_http(const char *method, const char *url, const char *ctype,
     printf("[xc] +%lldms  -> HTTP %ld, request took %lldms\n",
            t_out, status, t_out - t_in);
 
+    /* curl's own breakdown, because "the request took nine seconds" does not
+     * say which nine seconds. These are cumulative from the start of the
+     * transfer, in microseconds. */
+    {
+        curl_off_t dns = 0, tcp = 0, tls = 0, req = 0, first = 0, all = 0;
+        curl_easy_getinfo(c, CURLINFO_NAMELOOKUP_TIME_T, &dns);
+        curl_easy_getinfo(c, CURLINFO_CONNECT_TIME_T, &tcp);
+        curl_easy_getinfo(c, CURLINFO_APPCONNECT_TIME_T, &tls);
+        curl_easy_getinfo(c, CURLINFO_PRETRANSFER_TIME_T, &req);
+        curl_easy_getinfo(c, CURLINFO_STARTTRANSFER_TIME_T, &first);
+        curl_easy_getinfo(c, CURLINFO_TOTAL_TIME_T, &all);
+        printf("[xc]   dns %ldms, tcp %ldms, tls %ldms, sent %ldms, "
+               "1st byte %ldms, total %ldms\n",
+               (long)(dns / 1000), (long)(tcp / 1000), (long)(tls / 1000),
+               (long)(req / 1000), (long)(first / 1000), (long)(all / 1000));
+    }
+
     curl_slist_free_all(hdrs);
     /* No cleanup: the handle, its connection and its session cache are kept
      * for the next request. Measured either side anyway, because an unmeasured
@@ -586,11 +603,23 @@ static int msa_device_code(char *access, size_t accesssz,
         struct json_object *j = b.data ? json_tokener_parse(b.data) : NULL;
         int done = 0, failed = 0;
 
-        if (j && st == 200) {
-            if (xc_jstr(j, "access_token", access, accesssz)) {
-                xc_jstr(j, "refresh_token", refresh, refreshsz);
-                done = 1;
+        /* The status is evidence, not the verdict. On the poll that actually
+         * signed in, curl returned CURLE_OPERATION_TIMEDOUT and PCC reported
+         * "Microsoft refused the sign-in" - while the trace said "3823 out of
+         * 3823 bytes received" and the token was sitting complete in the
+         * buffer. The transfer was finished; it was the socket that curl could
+         * not finish with in time, and that is not Microsoft's answer.
+         *
+         * So: a body that parses and carries an access_token IS the token. The
+         * status still gets logged when it disagrees, because a sign-in that
+         * only works through a bug's side door is worth noticing. */
+        if (j && xc_jstr(j, "access_token", access, accesssz)) {
+            xc_jstr(j, "refresh_token", refresh, refreshsz);
+            if (st != 200) {
+                printf("[%s]   token is complete despite HTTP %ld - taking "
+                       "it\n", tag, st);
             }
+            done = 1;
         } else if (j) {
             char e[128];
             xc_jstr(j, "error", e, sizeof e);
@@ -608,8 +637,16 @@ static int msa_device_code(char *access, size_t accesssz,
             } else {
                 char d[300];
                 xc_jstr(j, "error_description", d, sizeof d);
-                printf("[%s] RESULT: sign-in stopped: %s\n", tag,
-                       e[0] ? e : "unknown");
+                /* The status and the size, because this branch is also where
+                 * a reply lands that carries no "error" key at all - which is
+                 * what a success looks like - and "sign-in stopped: unknown"
+                 * on its own sent me looking at Microsoft for an hour. The
+                 * body itself is never printed: on this path it is unexplained,
+                 * and an unexplained body is exactly the one that might hold a
+                 * token. */
+                printf("[%s] RESULT: sign-in stopped: %s (HTTP %ld, %lu "
+                       "bytes, no access_token)\n", tag,
+                       e[0] ? e : "no error field", st, (unsigned long)b.len);
                 if (d[0]) {
                     printf("[%s]   %.280s\n", tag, d);
                 }
@@ -619,10 +656,18 @@ static int msa_device_code(char *access, size_t accesssz,
                            ? "The code expired. Try again."
                            : strcmp(e, "authorization_declined") == 0
                                  ? "Sign-in was declined."
-                                 : "Microsoft refused the sign-in.");
+                                 : e[0] ? "Microsoft refused the sign-in."
+                                        : "The reply did not arrive whole. "
+                                          "Try again.");
                 }
                 failed = 1;
             }
+        } else {
+            /* No parseable body at all. This used to print nothing and poll
+             * again, which is the worst of both: the screen says nothing is
+             * wrong and the log says nothing happened. */
+            printf("[%s]   no reply to parse (HTTP %ld, %lu bytes) - polling "
+                   "on\n", tag, st, (unsigned long)b.len);
         }
         if (j) json_object_put(j);
         xc_buf_free(&b);
