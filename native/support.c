@@ -15,6 +15,13 @@
  * instead of crashing. ffmpeg's resamplers and chiaki's audio clock are
  * exactly the kind of code that would notice.
  */
+#include <errno.h>
+#include <stdarg.h>   /* fcntl is variadic; see its wrapper */
+#include <fcntl.h>
+#include <stddef.h>   /* size_t, for the wrappers below */
+#include <sys/socket.h>
+#include <unistd.h>
+
 void ps5_fp_ieee(void);
 
 #define MXCSR_DAZ (1u << 6)   /* denormals are zero */
@@ -221,4 +228,254 @@ void
 catchReturnFromMain(int status)
 {
     pcc_diag("exit", "returned from main, status=%d - entering exit()", status);
+}
+
+/* sceRandomGetRandomNumber, which a title cannot call either.
+ *
+ * Selecting Steam crashed between "init: identity_load" and "init: identity
+ * settled". pcc_secret's only sceRandom calls are in pcc_secret_write, which
+ * the read path never reaches, so the first call in that window is
+ * identity_create's - and this is the third module to behave this way after
+ * libSceKeyboard and libSceImeDialog. libSceRandom exports this one function
+ * and no initialiser, so there is nothing PCC can call to make it usable.
+ *
+ * arc4random_buf replaces it. That is not a weak fallback dressed up: it is a
+ * CSPRNG in the SDK's own static libc (arc4random.o), it needs no Sce module,
+ * and it is the standard BSD interface for exactly this. PCC's own fallbacks
+ * for a failing sceRandom - the clock-mixed PRNG in pcc_steam.c - are much
+ * worse, and pcc_secret refuses to write at all rather than reuse a GCM
+ * nonce, which would stop credentials being saved.
+ *
+ * BUT: an unseeded arc4random would be worse than either, because
+ * pcc_secret_write uses this for GCM nonces and a repeated nonce under one
+ * key breaks GCM badly. The comment in pcc_secret.c says so. So the first
+ * call checks it, and reports two booleans - never any of the bytes
+ * themselves. If either comes back 1, this is not fit for nonces and
+ * pcc_secret must not be allowed to use it.
+ */
+void arc4random_buf(void *, size_t);
+
+int __real_sceRandomGetRandomNumber(unsigned char *, size_t);
+int __wrap_sceRandomGetRandomNumber(unsigned char *, size_t);
+
+static int rng_checked;
+
+int
+__wrap_sceRandomGetRandomNumber(unsigned char *buf, size_t len)
+{
+    if (!rng_checked) {
+        unsigned char a[32];
+        unsigned char b[32];
+        int all_zero = 1;
+        int identical = 1;
+        size_t i;
+
+        rng_checked = 1;
+        arc4random_buf(a, sizeof a);
+        arc4random_buf(b, sizeof b);
+        for (i = 0; i < sizeof a; i++) {
+            if (a[i] != 0) {
+                all_zero = 0;
+            }
+            if (a[i] != b[i]) {
+                identical = 0;
+            }
+        }
+        pcc_diag("rng", "arc4random self-test: all-zero=%d identical=%d "
+                        "(both must be 0)", all_zero, identical);
+    }
+
+    if (buf == NULL || len == 0) {
+        return -1;
+    }
+    arc4random_buf(buf, len);
+    return 0;
+}
+
+/* sceKernelGetOpenPsId: the fourth module call a payload can make and a title
+ * cannot, after libSceKeyboard, libSceImeDialog and libSceRandom.
+ *
+ * It is this console's own 16-byte identifier, and pcc_secret derives the
+ * credential-encryption key from it. The crash moved here the moment
+ * sceRandomGetRandomNumber was dealt with: the trace reaches "identity:
+ * created, saving" and stops, which is identity_save -> pcc_secret_write ->
+ * derive_key -> here.
+ *
+ * REFUSING IS THE FIX, NOT A WORKAROUND.
+ * --------------------------------------
+ * The obvious move is to substitute some other per-console value and carry
+ * on. That would be wrong. The key must be unguessable and specific to this
+ * console; anything PCC could synthesise without the real id - a title id, a
+ * MAC address, a hostname - is reproducible by anyone, and credentials
+ * encrypted under it are credentials in clear text wearing a hat.
+ *
+ * pcc_secret already has exactly the right behaviour for this case and says
+ * so in its own words: "refusing to store credentials weakly". It returns an
+ * error, pcc_secret_write gives up, identity_save reports that hosts will
+ * need pairing again next time, and PCC carries on. So this returns the
+ * failure that path is built for.
+ *
+ * WHAT IT COSTS, PLAINLY: as a native app PCC cannot save Steam, Remote Play
+ * or Xbox credentials, so every launch starts unpaired. That is a real
+ * limitation and the right next thing to solve - but it is a limitation, not
+ * a crash, and not weak crypto.
+ */
+int __real_sceKernelGetOpenPsId(unsigned char *);
+int __wrap_sceKernelGetOpenPsId(unsigned char *);
+
+int
+__wrap_sceKernelGetOpenPsId(unsigned char *psid)
+{
+    (void)psid;
+    return -1;
+}
+
+/* pipe2, which a title is not allowed to call.
+ *
+ * This is what stopped Xbox Cloud, and it took a while because the error
+ * named the wrong thing:
+ *
+ *     transport error: Failed initialization -
+ *                      getaddrinfo() thread failed to start
+ *
+ * curl prints that for ANY failure in init_resolve_thread, and the one that
+ * actually fired was neither the thread nor getaddrinfo. Measured on the
+ * console, on the very thread that fails: pthread_create rc=0 with default
+ * attributes and with a 128 KiB stack, socketpair(AF_UNIX) rc=0, and
+ * getaddrinfo resolved login.microsoftonline.com successfully. All three
+ * innocent.
+ *
+ * curl 8.18.0's wakeup_create uses pipe2, and libcurl_la-socketpair.o
+ * references it. pipe2 is exported by NO module on this console - not
+ * libkernel, not libSceLibcInternal, nothing - so it resolves to a static
+ * wrapper in the SDK's libc that issues the FreeBSD syscall directly. A
+ * payload may make that syscall because it lives inside a web process. A
+ * title may not.
+ *
+ * Implemented over socketpair, which the probe proved works here. A
+ * socketpair is bidirectional where a pipe is not, so it is strictly more
+ * capable than what the caller asked for, and curl only wants wakeup
+ * semantics - write a byte at one end, read it at the other.
+ */
+int __wrap_pipe2(int *fds, int flags);
+
+int
+__wrap_pipe2(int *fds, int flags)
+{
+    int sv[2];
+    int i;
+
+    if (fds == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        return -1;
+    }
+
+    /* O_NONBLOCK is enforced; O_CLOEXEC is best-effort. The difference
+     * matters and it cost a launch to find.
+     *
+     * The first version treated a failed FD_CLOEXEC as fatal, and curl asks
+     * for exactly that - Curl_pipe calls pipe2(socks, O_CLOEXEC) when it is
+     * not asking for non-blocking. So this returned -1, wakeup_create failed,
+     * addr_ctx_create returned NULL, and curl reported it as ENOMEM because
+     * that is what its err variable was still initialised to:
+     *
+     *     [DNS] init threaded resolve of login.microsoftonline.com:443
+     *     [DNS] resolve thread failed init: 12
+     *     getaddrinfo() thread failed to start
+     *
+     * which is how a refused fcntl came to look like a thread that would not
+     * start, for nine launches.
+     *
+     * FD_CLOEXEC only matters to a process that execs, and a PS5 title never
+     * does - there is nothing for a descriptor to leak into. So failing to
+     * set it changes no observable behaviour here and must not fail the call.
+     *
+     * O_NONBLOCK is the opposite: a caller that asked for a non-blocking
+     * descriptor and silently got a blocking one would hang, so that one
+     * still fails honestly. */
+    for (i = 0; i < 2; i++) {
+        if (flags & O_NONBLOCK) {
+            int fl = fcntl(sv[i], F_GETFL, 0);
+            if (fl < 0 || fcntl(sv[i], F_SETFL, fl | O_NONBLOCK) < 0) {
+                goto fail;
+            }
+        }
+        if (flags & O_CLOEXEC) {
+            (void)fcntl(sv[i], F_SETFD, FD_CLOEXEC);
+        }
+    }
+    if (flags & ~(O_NONBLOCK | O_CLOEXEC)) {
+        errno = EINVAL;
+        goto fail;
+    }
+
+    fds[0] = sv[0];
+    fds[1] = sv[1];
+    return 0;
+
+fail:
+    close(sv[0]);
+    close(sv[1]);
+    return -1;
+}
+
+/* fcntl, and specifically F_SETFD with FD_CLOEXEC, which a title refuses.
+ *
+ * Measured, from curl's own trace:
+ *
+ *     transport error: Could not connect to server -
+ *                      fcntl set CLOEXEC: Invalid argument
+ *     [HTTPS-CONNECT] connect, all attempts failed
+ *
+ * curl sets FD_CLOEXEC on every socket it opens and treats a failure as
+ * fatal, so no connection can be made at all. The same call is what made the
+ * pipe2 wrapper above fail; that was fixed inside the wrapper, but curl does
+ * it independently and there is no reaching that from PCC.
+ *
+ * WHY RETURNING SUCCESS IS HONEST HERE, not a lie to shut curl up:
+ * FD_CLOEXEC exists so a descriptor is closed automatically if the process
+ * execs. A PS5 title never execs - there is no fork, no exec, nothing for a
+ * descriptor to leak into. The flag's entire purpose is unreachable, so a
+ * caller that sets it and a caller that does not are indistinguishable in
+ * every observable way. Reporting success costs nothing and loses nothing.
+ *
+ * Deliberately narrow. The real fcntl is tried first, so anything the console
+ * does support keeps working and keeps its real answer. Only F_SETFD, only
+ * when the requested bits are nothing but FD_CLOEXEC, and only when the real
+ * call actually failed, is the failure swallowed. Every other command and
+ * every other flag is forwarded untouched - a broad "pretend fcntl worked"
+ * would hide real errors like a failed F_SETFL on a socket PCC needs
+ * non-blocking.
+ */
+int __real_fcntl(int fd, int cmd, ...);
+int __wrap_fcntl(int fd, int cmd, ...);
+
+int
+__wrap_fcntl(int fd, int cmd, ...)
+{
+    va_list ap;
+    void *arg;
+    int rc;
+
+    /* fcntl is variadic and every command this platform has takes at most one
+     * argument, an int or a pointer. Reading one unconditionally is safe for
+     * the no-argument commands too: the value is ignored by the call. */
+    va_start(ap, cmd);
+    arg = va_arg(ap, void *);
+    va_end(ap);
+
+    rc = __real_fcntl(fd, cmd, arg);
+    if (rc >= 0) {
+        return rc;
+    }
+
+    if (cmd == F_SETFD && ((long)arg & ~(long)FD_CLOEXEC) == 0) {
+        /* Nothing was asked for beyond close-on-exec, and that cannot matter
+         * in a process that never execs. */
+        return 0;
+    }
+    return rc;
 }

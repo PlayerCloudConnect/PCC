@@ -20,6 +20,34 @@ sceImeDialogInit
 sceImeDialogTerm
 sceImeDialogGetStatus
 
+# sceRandomGetRandomNumber, the third module that a payload can call and a
+# title cannot. Replaced with arc4random_buf from the SDK's static libc, which
+# needs no Sce module. See native/support.c - including the self-test, because
+# pcc_secret uses this for GCM nonces.
+sceRandomGetRandomNumber
+
+# sceKernelGetOpenPsId, the console id pcc_secret derives its key from. Made
+# to FAIL in a title, deliberately: without the real id there is no honest
+# per-console key, and pcc_secret is already built to refuse rather than store
+# credentials weakly. Cost: no saved pairings as a native app. See
+# native/support.c.
+sceKernelGetOpenPsId
+
+# pipe2, which no module on this console exports, so it resolves to a static
+# libc wrapper issuing the raw FreeBSD syscall - permitted for a payload
+# inside a web process, refused for a title. curl 8.18.0's wakeup_create needs
+# it, and without it Xbox Cloud sign-in never sends a packet. Reimplemented
+# over socketpair, which a title CAN do. See native/support.c.
+pipe2
+
+# fcntl, for F_SETFD with FD_CLOEXEC only, which a title answers with EINVAL.
+# curl sets it on every socket it opens and treats failure as fatal, so
+# without this no HTTPS connection can be made at all. The real call is tried
+# first and every other command and flag is forwarded untouched. See
+# native/support.c for why reporting success is honest in a process that never
+# execs.
+fcntl
+
 # The allocator. A title's libSceLibcInternal heap is 8 MiB - one framebuffer -
 # so every one of these goes to dlmalloc over direct memory instead.
 malloc

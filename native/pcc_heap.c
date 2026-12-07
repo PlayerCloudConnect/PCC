@@ -273,6 +273,40 @@ pcc_dm_unmap(void *addr, size_t len)
  * heap corruption with a long fuse, found weeks later in a stream that drops.
  */
 
+/* ---- heap integrity checking, for a diagnostic build -------------------
+ *
+ * Enabled with -DPCC_HEAP_CHECK=1. dlmalloc's FOOTERS puts a checksum on
+ * every chunk and calls these on a mismatch, which turns silent heap damage
+ * into a line in the log at the moment it is noticed.
+ *
+ * Why this exists: Steam streams fine as a native app with SDL's HID provider
+ * disabled, and the host hangs up right after the negotiated config with it
+ * enabled. The negotiated config is identical either way - enable_remote_hid
+ * is hardcoded to 0, and the HID message is gated off before it is ever sent -
+ * so what differs is only what the enumeration DOES, and what it mostly does
+ * is allocate and free. A double free or a mismatched free there would be
+ * tolerated by the console libc's allocator and not by this one, and
+ * corrupted memory would make a later protobuf malformed, which is exactly
+ * what being hung up on with nothing logged locally looks like.
+ *
+ * USAGE_ERROR_ACTION is the interesting one: dlmalloc calls it when a pointer
+ * handed to free or realloc does not look like one of its chunks - a double
+ * free, say.
+ */
+void pcc_diag(const char *tag, const char *fmt, ...);
+
+static void
+pcc_heap_damaged(const char *what)
+{
+    pcc_diag("heap", "dlmalloc reports %s - the heap is damaged", what);
+}
+
+#ifdef PCC_HEAP_CHECK
+#define FOOTERS 1
+#define CORRUPTION_ERROR_ACTION(m)   pcc_heap_damaged("chunk corruption")
+#define USAGE_ERROR_ACTION(m, p)     pcc_heap_damaged("a bad pointer (double free?)")
+#endif
+
 /* ---- dlmalloc configuration -------------------------------------------- */
 
 /* No sbrk on this platform; every byte comes from the hooks above. */
