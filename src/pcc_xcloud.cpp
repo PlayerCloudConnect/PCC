@@ -27,6 +27,15 @@
 
 #include <rtc/rtc.hpp>
 
+/* For probe_ice_prereqs below: the two things libjuice needs before it can
+ * offer a host candidate - this console's own addresses, and a UDP socket. */
+#include <cerrno>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 extern "C" {
 /* json-c's linkhash.h (via pcc_xbox.h) defines a dozen static inline helpers,
  * and a C++ translation unit that uses none of them trips
@@ -715,50 +724,94 @@ extern "C" void pcc_xcloud_frame_available(ChiakiFfmpegDecoder *, void *user)
     static_cast<Stream *>(user)->frame_ready = true;
 }
 
-/* libdatachannel and libjuice keep a running account of what they are doing
- * and PCC was throwing it away. "Failed to gather local ICE candidates" is
- * libdatachannel's wording for juice_gather_candidates returning an error; the
- * reason it returned one is in libjuice's own log, one level down, and nobody
- * was listening. That is the same mistake as reading ihslib at Info and
- * concluding the RemoteHID message was never sent - it was, at Verbose.
+/* Why this, and not libdatachannel's own log.
  *
- * Debug rather than Verbose: Verbose dumps every STUN packet, and this log is
- * unbuffered onto /data, where a hundred and fifty lines a request cost curl
- * nine seconds a call. Gathering is short, but the habit is what bit us.
+ * Installing an rtc::InitLogger callback crashed the title at exactly the
+ * point that had previously thrown a clean "Failed to gather local ICE
+ * candidates", with not one line of rtc output reaching the log first. That
+ * logger runs on plog, whose formatter does time formatting - localtime and
+ * friends - which is not a call to trust in a title when a payload is the
+ * only place it has ever been exercised. So the library's account of itself
+ * is off the table for now, and the question gets asked directly.
  *
- * To the log only, never through say(): candidate lines carry the console's
- * own addresses, and say() puts its text on screen.
+ * The question is narrow. libjuice needs two things before it can produce a
+ * host candidate: a list of this console's own addresses, and a UDP socket to
+ * bind. tools/xcloudprobe flagged getifaddrs from the start as "exactly the
+ * sort of call a console libc may not have", and scripts/patch-libjuice.py
+ * exists because the resolver cannot even produce a bind address. All of that
+ * was measured as a payload. The native app links -lkernel where the payload
+ * links -lkernel_web, and that difference has already accounted for access,
+ * pipe2, fcntl, sleep, sceKeyboardInit, sceImeDialogGetStatus,
+ * sceRandomGetRandomNumber and sceKernelGetOpenPsId.
+ *
+ * Counts and errnos only - never an address. This gets streamed.
  */
-static void rtc_log_start(void)
+static void probe_ice_prereqs(void)
 {
-    static bool started = false;
+    struct ifaddrs *list = nullptr;
 
-    if (started) {
-        return;
-    }
-    started = true;
-
-    rtc::InitLogger(rtc::LogLevel::Debug,
-                    [](rtc::LogLevel lv, std::string msg) {
-        const char *name = "?";
-        switch (lv) {
-        case rtc::LogLevel::Fatal:   name = "fatal"; break;
-        case rtc::LogLevel::Error:   name = "error"; break;
-        case rtc::LogLevel::Warning: name = "warn";  break;
-        case rtc::LogLevel::Info:    name = "info";  break;
-        case rtc::LogLevel::Debug:   name = "debug"; break;
-        case rtc::LogLevel::Verbose: name = "trace"; break;
-        default: break;
+    errno = 0;
+    if (getifaddrs(&list) != 0) {
+        std::printf("[PCC] ice: getifaddrs failed, errno=%d - there can be no "
+                    "host candidates without it\n", errno);
+    } else {
+        int n4 = 0, n6 = 0, other = 0, up = 0, total = 0;
+        for (struct ifaddrs *p = list; p != nullptr; p = p->ifa_next) {
+            total++;
+            if (p->ifa_flags & IFF_UP) {
+                up++;
+            }
+            if (p->ifa_addr == nullptr) {
+                other++;
+            } else if (p->ifa_addr->sa_family == AF_INET) {
+                n4++;
+            } else if (p->ifa_addr->sa_family == AF_INET6) {
+                n6++;
+            } else {
+                other++;
+            }
         }
-        std::printf("[rtc:%s] %s\n", name, msg.c_str());
-    });
+        std::printf("[PCC] ice: getifaddrs ok - %d entries, %d IPv4, %d IPv6, "
+                    "%d other, %d up\n", total, n4, n6, other, up);
+        freeifaddrs(list);
+    }
+
+    /* The socket libjuice binds, built the way patch-libjuice.py builds it:
+     * IPv6 first and dual-stack, IPv4 as the fallback. */
+    int s6 = socket(AF_INET6, SOCK_DGRAM, 0);
+    std::printf("[PCC] ice: IPv6 dgram socket -> %d, errno=%d\n",
+                s6, s6 < 0 ? errno : 0);
+    if (s6 >= 0) {
+        struct sockaddr_in6 any6;
+        std::memset(&any6, 0, sizeof any6);
+        any6.sin6_family = AF_INET6;
+        errno = 0;
+        int rc = bind(s6, (struct sockaddr *)&any6, sizeof any6);
+        std::printf("[PCC] ice: IPv6 wildcard bind -> %d, errno=%d\n",
+                    rc, rc < 0 ? errno : 0);
+        close(s6);
+    }
+
+    int s4 = socket(AF_INET, SOCK_DGRAM, 0);
+    std::printf("[PCC] ice: IPv4 dgram socket -> %d, errno=%d\n",
+                s4, s4 < 0 ? errno : 0);
+    if (s4 >= 0) {
+        struct sockaddr_in any4;
+        std::memset(&any4, 0, sizeof any4);
+        any4.sin_family = AF_INET;
+        errno = 0;
+        int rc = bind(s4, (struct sockaddr *)&any4, sizeof any4);
+        std::printf("[PCC] ice: IPv4 wildcard bind -> %d, errno=%d\n",
+                    rc, rc < 0 ? errno : 0);
+        close(s4);
+    }
 }
 
 int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
                       const char *title_id, const PccSettings *set,
                       const PccStreamUi *ui, char *status, int statussz)
 {
-    rtc_log_start();
+    probe_ice_prereqs();
 
     Session s;
     s.auth = auth;
