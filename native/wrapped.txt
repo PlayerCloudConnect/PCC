@@ -73,3 +73,11 @@ strdup
 strndup
 vasprintf
 realpath
+
+# pipe, the plain one, for libjuice. Its poll registry interrupts its own poll
+# loop through a pipe, and conn_poll_registry_init is the only path in
+# agent_gather_candidates that aborts the gather - which is what produced
+# "Failed to gather local ICE candidates" with getifaddrs returning nine
+# entries and UDP sockets of both families binding with errno 0. Same
+# socketpair stand-in as pipe2. See native/support.c.
+pipe

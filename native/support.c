@@ -357,7 +357,38 @@ __wrap_sceKernelGetOpenPsId(unsigned char *psid)
  * capable than what the caller asked for, and curl only wants wakeup
  * semantics - write a byte at one end, read it at the other.
  */
+int __wrap_pipe(int *fds);
 int __wrap_pipe2(int *fds, int flags);
+
+/* The plain pipe, for libjuice.
+ *
+ * "Failed to gather local ICE candidates" came from exactly one line. libjuice
+ * gathers nothing until conn_create succeeds, conn_create needs its poll
+ * registry, and conn_poll_registry_init opens a pipe to interrupt its own poll
+ * loop with:
+ *
+ *     int pipefds[2];
+ *     if (pipe(pipefds)) {
+ *         JLOG_FATAL("Pipe creation failed");
+ *
+ * Measured on the console first, so this is not reasoning by analogy:
+ * getifaddrs returns nine entries, and a wildcard UDP socket of either family
+ * opens and binds with errno 0. The addresses and the sockets were never the
+ * problem - and a failing conn_get_addrs would not even have aborted the
+ * gather, it only logs and carries on with zero candidates. conn_create is the
+ * single path in agent_gather_candidates that returns -1.
+ *
+ * Same cause as pipe2 below, so the same remedy: a socketpair, which a title
+ * can create. Bidirectional rather than one-way, which costs nothing here -
+ * libjuice writes one byte to fds[1], reads it from fds[0], and never relies
+ * on the other direction being closed. It sets O_NONBLOCK itself with fcntl
+ * afterwards, on a socket, where that works.
+ */
+int
+__wrap_pipe(int *fds)
+{
+    return __wrap_pipe2(fds, 0);
+}
 
 int
 __wrap_pipe2(int *fds, int flags)
