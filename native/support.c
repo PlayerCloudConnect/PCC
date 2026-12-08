@@ -19,6 +19,7 @@
 #include <stdarg.h>   /* fcntl is variadic; see its wrapper */
 #include <fcntl.h>
 #include <stdio.h>    /* printf, for libjuice's log handler below */
+#include <string.h>   /* strstr, for the juice log filter */
 #include <stddef.h>   /* size_t, for the wrappers below */
 #include <sys/ioctl.h>  /* FIONBIO; see the ioctl wrapper */
 #include <sys/socket.h>
@@ -386,6 +387,37 @@ void __real_juice_set_log_level(int level);
 void __wrap_juice_set_log_handler(pcc_juice_log_cb cb);
 void __wrap_juice_set_log_level(int level);
 
+/* At Verbose, libjuice narrates every STUN packet it sends and receives. All
+ * of it, written unbuffered onto /data from inside the connectivity-check
+ * timer, would be the curl trace all over again - a trace slow enough to
+ * change the thing it is tracing, which there cost nine seconds a request and
+ * sent me chasing Microsoft's servers for an afternoon.
+ *
+ * But the pairing is what needs watching: candidates gather, the state goes to
+ * connecting, and then nothing until PCC gives up. So Verbose is asked for and
+ * then filtered down to the lines about pairs, states and failures. Every
+ * other level passes through whole.
+ */
+static int
+pcc_juice_interesting(const char *message)
+{
+    static const char *const keep[] = {
+        "pair", "Pair", "state", "State", "nomin", "ailed", "imeout",
+        "candidate", "Candidate", "elect", "efresh", "Agent", "turn", "TURN"
+    };
+    size_t i;
+
+    if (message == NULL) {
+        return 1;
+    }
+    for (i = 0; i < sizeof keep / sizeof keep[0]; i++) {
+        if (strstr(message, keep[i]) != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void
 pcc_juice_log(int level, const char *message)
 {
@@ -394,6 +426,9 @@ pcc_juice_log(int level, const char *message)
                                          "warn",  "error", "fatal", "none" };
     const char *name = "?";
 
+    if (level == 0 && !pcc_juice_interesting(message)) {
+        return;
+    }
     if (level >= 0 && level < (int)(sizeof names / sizeof names[0])) {
         name = names[level];
     }
@@ -411,7 +446,7 @@ void
 __wrap_juice_set_log_level(int level)
 {
     (void)level;
-    __real_juice_set_log_level(1); /* JUICE_LOG_LEVEL_DEBUG */
+    __real_juice_set_log_level(0); /* JUICE_LOG_LEVEL_VERBOSE, filtered above */
 }
 
 /* --- ioctl, for FIONBIO on a socket --------------------------------------

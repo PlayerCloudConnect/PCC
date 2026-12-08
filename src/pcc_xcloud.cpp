@@ -922,6 +922,22 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
             }
         });
         pc->onStateChange([&](rtc::PeerConnection::State st) {
+            /* Logged, because this was the last silent thing in the path. The
+             * run that produced "no path between this console and the service"
+             * added two remote candidates, said "connecting", and then went
+             * quiet for twenty seconds - and nothing anywhere recorded whether
+             * the connection had failed, closed, or simply never moved. */
+            const char *name = "?";
+            switch (st) {
+            case rtc::PeerConnection::State::New:          name = "new"; break;
+            case rtc::PeerConnection::State::Connecting:   name = "connecting"; break;
+            case rtc::PeerConnection::State::Connected:    name = "connected"; break;
+            case rtc::PeerConnection::State::Disconnected: name = "disconnected"; break;
+            case rtc::PeerConnection::State::Failed:       name = "failed"; break;
+            case rtc::PeerConnection::State::Closed:       name = "closed"; break;
+            }
+            std::printf("[PCC] xcloud: peer state -> %s\n", name);
+
             if (st == rtc::PeerConnection::State::Connected) {
                 connected = true;
             } else if (st == rtc::PeerConnection::State::Failed
