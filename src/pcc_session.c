@@ -629,6 +629,23 @@ static int stream_run(ChiakiLog *log, ChiakiConnectInfo *info, ChiakiCodec codec
             SDL_Delay(2);
         }
 
+#ifdef PCC_NATIVE_APP
+        /* stdout is fully buffered in the native app, because a write to
+         * /data costs most of a second and unbuffered logging broke Xbox
+         * Cloud's ICE outright. The main event loop does not run during a
+         * stream, so without this a whole Remote Play session's log sits
+         * unread in the buffer, and is lost if the app goes down. */
+        {
+            static Uint32 last_flush;
+            Uint32 now_ms = SDL_GetTicks();
+
+            if (now_ms - last_flush >= 500) {
+                last_flush = now_ms;
+                fflush(stdout);
+            }
+        }
+#endif
+
         if (!connected && SDL_GetTicks() - t0 > 20000) {
             break;   /* never connected */
         }

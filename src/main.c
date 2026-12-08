@@ -1200,6 +1200,30 @@ int main(void)
 
     while (running) {
         SDL_Event e;
+
+#ifdef PCC_NATIVE_APP
+        /* Keep the log current, whatever PCC is doing.
+         *
+         * stdout is fully buffered here (see redirect_stdio) because a write
+         * to /data costs most of a second and unbuffered logging broke ICE
+         * outright. The flush that pays for that lived only in the Xbox Cloud
+         * stream loop, which meant Steam and Remote Play could run a whole
+         * session with their logs sitting unread in the buffer - and lose
+         * them entirely if the app went down.
+         *
+         * This loop runs in every mode, so the flush belongs here. Twice a
+         * second: two writes, against the second-per-line it replaces. */
+        {
+            static Uint32 pcc_last_flush;
+            Uint32 pcc_now = SDL_GetTicks();
+
+            if (pcc_now - pcc_last_flush >= 500) {
+                pcc_last_flush = pcc_now;
+                fflush(stdout);
+            }
+        }
+#endif
+
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) {
                 running = 0;

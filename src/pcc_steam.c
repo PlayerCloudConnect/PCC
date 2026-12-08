@@ -900,6 +900,23 @@ int pcc_steam_stream(PccSteam *st, const PccSettings *set,
                 av_frame_free(&ff.frame);
             }
         }
+
+#ifdef PCC_NATIVE_APP
+        /* stdout is fully buffered in the native app, because a write to
+         * /data costs most of a second and unbuffered logging broke Xbox
+         * Cloud's ICE outright. The main event loop does not run during a
+         * stream, so without this a whole Steam session's log sits unread in
+         * the buffer, and is lost if the app goes down. Twice a second. */
+        {
+            static Uint32 last_flush;
+            Uint32 now_ms = SDL_GetTicks();
+
+            if (now_ms - last_flush >= 500) {
+                last_flush = now_ms;
+                fflush(stdout);
+            }
+        }
+#endif
         SDL_Delay(2);
     }
 
