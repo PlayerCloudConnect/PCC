@@ -95,8 +95,13 @@ static const PsnFlow PSN_FLOWS[] = {
         A_PROFILE, "accountId"
     },
     {
+        /* Straight at ca.account.sony.com, because that is where Sony sent
+         * us. Asking the other host produced a 302 to exactly this URL with
+         * the parameters intact - not an error, a host bounce - which is also
+         * why psn_code now follows redirects itself. */
         "remoteplay",
-        B_BASE "/authorize?service_entity=urn:service-entity:psn"
+        "https://ca.account.sony.com/api/v1/oauth/authorize"
+               "?service_entity=urn:service-entity:psn"
                "&response_type=code&client_id=" B_CLIENT_ID
                "&redirect_uri=" B_REDIRECT
                "&scope=psn:clientapp&request_locale=en_US"
@@ -230,45 +235,57 @@ static int psn_code(const PsnFlow *f, const char *npsso, char *code,
     }
 
     hdrs = curl_slist_append(hdrs, cookie);
-    curl_easy_setopt(c, CURLOPT_URL, f->authorize);
     curl_easy_setopt(c, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, psn_collect);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
 
-    CURLcode rc = curl_easy_perform(c);
-    if (rc == CURLE_OK) {
+    /* Follow the hops by hand rather than letting curl do it.
+     *
+     * curl's own CURLOPT_FOLLOWLOCATION cannot finish this journey: the last
+     * hop is a custom scheme - com.scee.psxandroid.scecompcall:// - which
+     * curl rightly refuses to fetch, and a redirect it will not follow is a
+     * redirect whose URL we would have to dig out of the error anyway. Doing
+     * it here means the cookie goes on every hop and the loop stops the
+     * instant a code appears, which is the only thing wanted.
+     *
+     * Three hops is enough for what Sony actually does: the Remote Play
+     * authorize on one SSO host answers with a 302 to the same request on
+     * ca.account.sony.com, and that is the hop the first version threw away.
+     */
+    char next[2600];
+    snprintf(next, sizeof next, "%s", f->authorize);
+
+    CURLcode rc = CURLE_OK;
+
+    for (int hop = 0; hop < 3 && !ok; hop++) {
+        location = NULL;
+        status = 0;
+        psn_buf_free(&body);
+
+        curl_easy_setopt(c, CURLOPT_URL, next);
+        rc = curl_easy_perform(c);
+        if (rc != CURLE_OK) {
+            snprintf(err, errsz, "Could not reach Sony (%s).",
+                     curl_easy_strerror(rc));
+            break;
+        }
         curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
         curl_easy_getinfo(c, CURLINFO_REDIRECT_URL, &location);
-    }
 
-    printf("[PCC:psn] %s authorize -> HTTP %ld%s\n", f->name, status,
-           location ? "" : ", no redirect");
-    if (location) {
-        psn_log_redirect(f->name, location);
-    }
+        printf("[PCC:psn] %s authorize hop %d -> HTTP %ld%s\n",
+               f->name, hop + 1, status, location ? "" : ", no redirect");
 
-    if (rc != CURLE_OK) {
-        snprintf(err, errsz, "Could not reach Sony (%s).",
-                 curl_easy_strerror(rc));
-    } else if (!location) {
-        snprintf(err, errsz,
-                 "Sony asked for a fresh sign-in (HTTP %ld), so the NPSSO has "
-                 "expired.", status);
-    } else {
-        const char *q = strstr(location, "code=");
-
-        if (!q) {
-            /* Sony puts the reason in the redirect, and the log above has it
-             * verbatim. The user cannot act on "invalid_client"; they can act
-             * on an expired token, which is the common case. */
-            const char *why = strstr(location, "error=");
-
+        if (!location) {
             snprintf(err, errsz,
-                     why ? "Sony refused this sign-in method. The log has its "
-                           "reason."
-                         : "Sony redirected without a code.");
-        } else {
+                     "Sony answered HTTP %ld with no redirect, so it wants a "
+                     "sign-in it cannot do silently.", status);
+            break;
+        }
+        psn_log_redirect(f->name, location);
+
+        const char *q = strstr(location, "code=");
+        if (q) {
             q += 5;
             size_t i = 0;
 
@@ -281,6 +298,24 @@ static int psn_code(const PsnFlow *f, const char *npsso, char *code,
             if (!ok) {
                 snprintf(err, errsz, "Sony's code was empty.");
             }
+            break;
+        }
+        if (strstr(location, "error=")) {
+            /* A real refusal, and the log above has Sony's own words for it.
+             * login_required means the npsso was not accepted - which is
+             * worth saying plainly, because it is the only one of these the
+             * user can do anything about. */
+            snprintf(err, errsz,
+                     strstr(location, "login_required")
+                         ? "Sony did not accept the NPSSO (login_required)."
+                         : "Sony refused this sign-in method; the log has its "
+                           "reason.");
+            break;
+        }
+        /* Not a code and not an error: a plain hop. Carry the cookie onward. */
+        snprintf(next, sizeof next, "%s", location);
+        if (hop == 2) {
+            snprintf(err, errsz, "Sony kept redirecting without a code.");
         }
     }
 
