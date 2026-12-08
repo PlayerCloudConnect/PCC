@@ -474,11 +474,37 @@ __wrap_juice_set_log_handler(pcc_juice_log_cb cb)
     __real_juice_set_log_handler(pcc_juice_log);
 }
 
+/* Debug, not Verbose, and this is not a preference - Verbose breaks ICE.
+ *
+ * Measured from the shared clock, with Verbose on:
+ *
+ *     t=10670767 Entering poll on 1 sockets for 0 ms
+ *     t=10671696 Leaving poll
+ *
+ * 929 milliseconds for a poll with a zero timeout. The poll returns at once;
+ * what costs the second is writing the line. This log is unbuffered onto
+ * /data, every line is a write syscall, and at Verbose libjuice writes several
+ * per iteration of its connectivity loop.
+ *
+ * The consequence is not slow logging, it is a broken protocol. libjuice
+ * schedules its next action from the clock, so a loop that takes a second per
+ * turn drifts: the poll timeouts went to 60000 ms and 36683 ms, and the first
+ * connectivity check did not leave for fifty-three seconds, by which time PCC
+ * had given up. Checks that should be fifty milliseconds apart were tens of
+ * seconds apart.
+ *
+ * Debug keeps what matters - "STUN entry 0: Sending request to ...",
+ * "Received STUN Binding request", "Candidate pair check failed", every state
+ * change - and drops the per-iteration narration: Entering poll, Leaving poll,
+ * Bookkeeping, Interrupting connections thread. That is the same mistake the
+ * curl trace made, where 150 lines a request cost nine seconds and had me
+ * blaming Microsoft's servers. I removed the filter that was preventing it.
+ */
 void
 __wrap_juice_set_log_level(int level)
 {
     (void)level;
-    __real_juice_set_log_level(0); /* JUICE_LOG_LEVEL_VERBOSE, filtered above */
+    __real_juice_set_log_level(1); /* JUICE_LOG_LEVEL_DEBUG */
 }
 
 /* --- ioctl, for FIONBIO on a socket --------------------------------------
