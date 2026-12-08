@@ -155,6 +155,90 @@ SOCKTYPE_FIX = """		if (ai->ai_family == AF_INET || ai->ai_family == AF_INET6) {
 		}"""
 
 
+# ---------------------------------------------------------------------------
+# Third patch: never read the interrupt pipe without asking poll first.
+#
+# conn_poll_process drains the pipe that wakes its own poll loop with
+#
+#     char dummy;
+#     while (read(interrupt_pfd->fd, &dummy, 1) > 0) { }
+#
+# which terminates only on a non-blocking descriptor, where the read that finds
+# it empty returns EAGAIN. libjuice sets that up with
+# fcntl(pipefds[i], F_SETFL, O_NONBLOCK) and does not check the result, which
+# is reasonable, because that call does not fail on any other platform.
+#
+# On a PS5 title it does not work, and not in the way first assumed. Measured
+# in this order, each line costing a launch:
+#
+#   F_SETFL O_NONBLOCK on a UDP socket                 -1, errno 13 (EACCES)
+#   ioctl FIONBIO on the same socket                   -1, errno 13
+#   F_GETFL on the same socket                          6 = O_RDWR|O_NONBLOCK
+#   socketpair(..., SOCK_STREAM | SOCK_NONBLOCK, ...)   accepted
+#   F_GETFL on both of its ends                         6 and 6 - flag IS set
+#   read() of that empty socket                         blocked for ever
+#
+# So the flag can be read, cannot be written, and is not honoured even when it
+# is set at creation. No arrangement of flags makes this loop exit. The
+# consequence was a connections thread that stopped dead after two poll
+# iterations, no connectivity check ever sent, and PCC reporting no path to a
+# service that was sitting there waiting for one.
+#
+# poll(), by contrast, is honoured exactly: rc=0 after 151ms on an empty
+# descriptor, rc=1 at 0ms on a ready one. So ask poll, and read only what poll
+# says is waiting. Then the read can never be the call that blocks.
+DRAIN_MARKER = "PCC: ask poll before every read"
+
+DRAIN_ANCHOR = (
+    "\t\tchar dummy;\n"
+    "\t\twhile (read(interrupt_pfd->fd, &dummy, 1) > 0) {\n"
+    "\t\t\t// Ignore\n"
+    "\t\t}\n"
+)
+
+DRAIN_FIX = (
+    "\t\t// " + DRAIN_MARKER + ".\n"
+    "\t\t//\n"
+    "\t\t// This loop relied on O_NONBLOCK making the read that finds the\n"
+    "\t\t// pipe empty return EAGAIN. A PS5 title reports that flag as set,\n"
+    "\t\t// refuses every attempt to change it, and does not honour it: the\n"
+    "\t\t// read blocks, this thread never returns, and no connectivity\n"
+    "\t\t// check is ever sent. poll() is honoured here, so nothing is read\n"
+    "\t\t// that poll has not already said is waiting.\n"
+    "\t\tchar dummy;\n"
+    "\t\tstruct pollfd drain_pfd;\n"
+    "\t\tdrain_pfd.fd = interrupt_pfd->fd;\n"
+    "\t\tdrain_pfd.events = POLLIN;\n"
+    "\t\tfor (;;) {\n"
+    "\t\t\tdrain_pfd.revents = 0;\n"
+    "\t\t\tif (poll(&drain_pfd, 1, 0) != 1)\n"
+    "\t\t\t\tbreak;\n"
+    "\t\t\tif (!(drain_pfd.revents & POLLIN))\n"
+    "\t\t\t\tbreak;\n"
+    "\t\t\tif (read(interrupt_pfd->fd, &dummy, 1) <= 0)\n"
+    "\t\t\t\tbreak;\n"
+    "\t\t}\n"
+)
+
+
+def patch_conn_poll(root):
+    path = os.path.join(root, "libdatachannel", "deps", "libjuice", "src",
+                        "conn_poll.c")
+    if not os.path.exists(path):
+        sys.exit("ERROR: %s missing" % path)
+    text = io.open(path, encoding="utf-8").read()
+    if DRAIN_MARKER in text:
+        print("libjuice: interrupt-drain patch already applied")
+        return
+    if text.count(DRAIN_ANCHOR) != 1:
+        sys.exit("ERROR: the interrupt drain loop does not look as expected "
+                 "in %s; libjuice has changed and this patch needs rewriting"
+                 % path)
+    io.open(path, "w", encoding="utf-8", newline="\n").write(
+        text.replace(DRAIN_ANCHOR, DRAIN_FIX))
+    print("libjuice: interrupt-drain patch applied to %s" % path)
+
+
 def patch_ice(root):
     path = os.path.join(root, "libdatachannel", "deps", "libjuice", "src",
                         "ice.c")
@@ -185,6 +269,7 @@ def main():
     if MARKER in text:
         print("libjuice: PS5 bind patch already applied")
         patch_ice(root)
+        patch_conn_poll(root)
         return
     if text.count(ANCHOR) != 1:
         sys.exit("ERROR: udp_create_socket does not look as expected in %s; "
@@ -195,6 +280,7 @@ def main():
     print("libjuice: PS5 bind patch applied to %s" % path)
 
     patch_ice(root)
+    patch_conn_poll(root)
 
 
 if __name__ == "__main__":

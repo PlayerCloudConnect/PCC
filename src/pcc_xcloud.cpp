@@ -821,16 +821,29 @@ static void probe_ice_prereqs(void)
                     (f0 >= 0 && (f0 & O_NONBLOCK)) ? "yes" : "NO",
                     (f1 >= 0 && (f1 & O_NONBLOCK)) ? "yes" : "NO");
 
-        /* And the behaviour itself: a read of an empty pipe must fail rather
-         * than wait. Only attempted when the flags above say it will - if they
-         * said NO, this would hang, and that line would be the last thing in
-         * the log. */
-        if (f0 >= 0 && (f0 & O_NONBLOCK)) {
+        /* The previous version of this read the empty pipe directly, on the
+         * strength of those flags, and froze the app - which is exactly how we
+         * learned that the flag is reported and not honoured. So: never a
+         * blind read again. poll answers the same question and is measured to
+         * work, and recv with MSG_DONTWAIT asks per-call rather than relying
+         * on the descriptor's state, which is worth knowing about for its own
+         * sake. */
+        {
+            struct pollfd q;
             char d;
+            ssize_t r;
+
+            q.fd = pfd[0];
+            q.events = POLLIN;
+            q.revents = 0;
+            std::printf("[PCC] ice: poll of an empty pipe -> %d, revents=0x%x "
+                        "(want 0)\n",
+                        poll(&q, 1, 0), (unsigned)q.revents);
+
             errno = 0;
-            ssize_t r = read(pfd[0], &d, 1);
-            std::printf("[PCC] ice: read of an empty pipe -> %d, errno=%d "
-                        "(want -1 with EAGAIN=35)\n",
+            r = recv(pfd[0], &d, 1, MSG_DONTWAIT);
+            std::printf("[PCC] ice: recv MSG_DONTWAIT on an empty pipe -> %d, "
+                        "errno=%d (want -1 with EAGAIN=35)\n",
                         (int)r, r < 0 ? errno : 0);
         }
         close(pfd[0]);
