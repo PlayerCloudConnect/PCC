@@ -34,7 +34,9 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <poll.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -793,6 +795,64 @@ static void probe_ice_prereqs(void)
         std::printf("[PCC] ice: pipe() ok -> fds %d,%d\n", pfd[0], pfd[1]);
         close(pfd[0]);
         close(pfd[1]);
+    }
+
+    /* Does poll() honour a timeout here?
+     *
+     * This is the question the last run left. libjuice registers the candidate
+     * pair, unfreezes it, and then sends no connectivity check at all - no
+     * STUN line, no send error, and its connections thread alive throughout.
+     * Those checks are driven from conn_poll's own loop, which calls poll()
+     * with a computed timeout and does its bookkeeping when the timeout
+     * expires. A poll() that blocks instead of returning 0 would produce
+     * exactly this: a live thread, no error, and a timer that never fires.
+     *
+     * Two measurements. First with nothing to read, where poll must come back
+     * after about the timeout with 0. Then with a byte waiting, where it must
+     * come back at once with 1. The elapsed time is the whole point, so it is
+     * taken from CLOCK_MONOTONIC on both sides.
+     *
+     * If the first one never returns, PCC will sit here when a game starts -
+     * which is itself the answer, and the log will stop on the line below. */
+    {
+        int tp[2] = { -1, -1 };
+
+        if (pipe(tp) == 0) {
+            struct pollfd pfd;
+            struct timespec a, b;
+            long long ms;
+            int rc;
+
+            std::printf("[PCC] ice: poll() timeout test, 150ms, nothing to "
+                        "read\n");
+            pfd.fd = tp[0];
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            clock_gettime(CLOCK_MONOTONIC, &a);
+            rc = poll(&pfd, 1, 150);
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            ms = (long long)(b.tv_sec - a.tv_sec) * 1000
+                 + (b.tv_nsec - a.tv_nsec) / 1000000;
+            std::printf("[PCC] ice: poll() empty -> rc=%d after %lldms, "
+                        "errno=%d (want rc=0 near 150ms)\n",
+                        rc, ms, rc < 0 ? errno : 0);
+
+            if (write(tp[1], "x", 1) == 1) {
+                pfd.fd = tp[0];
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                clock_gettime(CLOCK_MONOTONIC, &a);
+                rc = poll(&pfd, 1, 150);
+                clock_gettime(CLOCK_MONOTONIC, &b);
+                ms = (long long)(b.tv_sec - a.tv_sec) * 1000
+                     + (b.tv_nsec - a.tv_nsec) / 1000000;
+                std::printf("[PCC] ice: poll() ready -> rc=%d after %lldms, "
+                            "revents=0x%x (want rc=1 at once)\n",
+                            rc, ms, (unsigned)pfd.revents);
+            }
+            close(tp[0]);
+            close(tp[1]);
+        }
     }
 
     /* The socket libjuice binds, built the way patch-libjuice.py builds it:
