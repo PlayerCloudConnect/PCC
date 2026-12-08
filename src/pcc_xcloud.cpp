@@ -15,6 +15,7 @@
  * by scripts/setup-xcloud.sh; without them this cannot work. See
  * docs/xcloud.md.
  */
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -1128,28 +1129,85 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
             }
         }
         send_candidates(s, mine);
+        std::printf("[PCC] xcloud: sent %d local candidate(s)\n",
+                    (int)mine.size());
 
+        /* The old loop stopped as soon as a poll came back non-empty, and then
+         * skipped every end-of-candidates marker in it. A first reply holding
+         * nothing but that marker therefore counted as success and added
+         * nothing - which is exactly what the log showed: one GET /ice, no
+         * "Adding remote candidate" from libjuice, and twenty seconds of
+         * connecting to nobody.
+         *
+         * So: accumulate real candidates across polls, and treat the marker as
+         * what it says it is - the end of a list, not a list. Stop when there
+         * is something to pair with AND either the far end has said it is done
+         * or a poll brought nothing new.
+         *
+         * Counts and candidate types only in the log, never the candidate
+         * itself: those carry this console's addresses. */
         std::vector<Ice> theirs;
-        for (int i = 0; i < 30 && theirs.empty(); i++) {
-            theirs = poll_candidates(s);
-            if (theirs.empty()) {
-                sleep_ms(1000);
+        std::vector<std::string> seen;
+        bool done_said = false;
+        int polls = 0;
+
+        for (int i = 0; i < 30; i++) {
+            std::vector<Ice> got = poll_candidates(s);
+            int real = 0, eoc = 0, dup = 0;
+            polls++;
+
+            for (const auto &c : got) {
+                if (c.candidate.find("end-of-candidates") != std::string::npos) {
+                    eoc++;
+                    done_said = true;
+                    continue;
+                }
+                if (std::find(seen.begin(), seen.end(), c.candidate)
+                    != seen.end()) {
+                    dup++;
+                    continue;
+                }
+                seen.push_back(c.candidate);
+                theirs.push_back(c);
+                real++;
             }
+
+            if (real || eoc || dup) {
+                std::printf("[PCC] xcloud: ice poll %d -> %d new, %d repeat, "
+                            "%d end-of-candidates (%d held)\n",
+                            polls, real, dup, eoc, (int)theirs.size());
+            }
+            if (!theirs.empty() && (done_said || real == 0)) {
+                break;
+            }
+            sleep_ms(1000);
         }
+        std::printf("[PCC] xcloud: %d remote candidate(s) after %d poll(s)%s\n",
+                    (int)theirs.size(), polls,
+                    done_said ? ", far end finished" : "");
+
         std::vector<std::string> remote_mids = mids_in_order(answer);
         std::string bundle = remote_mids.empty() ? "0" : remote_mids.front();
+        int added = 0, refused = 0;
         for (const auto &c : theirs) {
-            if (c.candidate.find("end-of-candidates") != std::string::npos) {
-                continue;
-            }
             try {
                 pc->addRemoteCandidate(
                     rtc::Candidate(c.candidate, c.mid.empty() ? bundle : c.mid));
-            } catch (const std::exception &) {
+                added++;
+            } catch (const std::exception &ex) {
                 /* One candidate the stack will not take is not the end: the
-                 * others still pair. */
+                 * others still pair. But it was silent, and a silent catch
+                 * here is indistinguishable from an empty list - so it says
+                 * so now. The reason is a format complaint, not an address. */
+                refused++;
+                if (refused == 1) {
+                    std::printf("[PCC] xcloud: a remote candidate was "
+                                "refused: %.100s\n", ex.what());
+                }
             }
         }
+        std::printf("[PCC] xcloud: %d candidate(s) added, %d refused\n",
+                    added, refused);
 
         say("connecting");
 
