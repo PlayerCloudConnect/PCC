@@ -221,6 +221,76 @@ DRAIN_FIX = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Fourth patch: make agent_bookkeeping say what it sees.
+#
+# ICE now reaches a successful connectivity check two and a half seconds in:
+#
+#     Candidate pair check succeeded
+#
+# and then the agent never advances. It stays in "connecting", libjuice never
+# logs "Changing state to connected", libdatachannel's IceState stays
+# "checking", and after the give-up timer the peer connection closes. Microsoft
+# keeps sending Binding requests throughout and PCC answers every one, so the
+# path works both ways; what never happens is nomination.
+#
+# The cause is narrowed to one variable. Both "New selected pair" (Debug) and
+# the transition to connected live inside `if (selected_pair)`, and neither
+# appears in the log, so selected_pair is NULL on every pass - even though the
+# check that succeeded set its pair's state to SUCCEEDED, which is exactly the
+# condition that should set it:
+#
+#     } else if (pair->state == ICE_CANDIDATE_PAIR_STATE_SUCCEEDED) {
+#             if (!selected_pair)
+#                     selected_pair = pair;
+#
+# So either the loop has nothing to iterate over - candidate_pairs_count of
+# zero, or ordered_pairs not holding the pair that succeeded - or bookkeeping
+# is not running at all after the success. Those are different bugs with
+# different fixes, and no amount of reading the source decides between them.
+#
+# One Debug line per pass. Bookkeeping runs a handful of times per attempt and
+# the log is buffered now, so this costs nothing.
+BOOK_MARKER = "PCC: say what bookkeeping sees"
+
+BOOK_ANCHOR = (
+    "\tif (selected_pair) {\n"
+    "\t\t// Change selected entry if this is a new selected pair\n"
+)
+
+BOOK_FIX = (
+    "\t// " + BOOK_MARKER + ".\n"
+    "\tJLOG_DEBUG(\"Bookkeeping saw: pairs=%d selected=%s nominated=%s \"\n"
+    "\t           \"pending=%d first_pair_state=%d mode=%d\",\n"
+    "\t           agent->candidate_pairs_count, selected_pair ? \"yes\" : \"no\",\n"
+    "\t           nominated_pair ? \"yes\" : \"no\", pending_count,\n"
+    "\t           agent->candidate_pairs_count > 0\n"
+    "\t               ? (int)agent->ordered_pairs[0]->state : -1,\n"
+    "\t           (int)agent->mode);\n"
+    "\n"
+    "\tif (selected_pair) {\n"
+    "\t\t// Change selected entry if this is a new selected pair\n"
+)
+
+
+def patch_bookkeeping(root):
+    path = os.path.join(root, "libdatachannel", "deps", "libjuice", "src",
+                        "agent.c")
+    if not os.path.exists(path):
+        sys.exit("ERROR: %s missing" % path)
+    text = io.open(path, encoding="utf-8").read()
+    if BOOK_MARKER in text:
+        print("libjuice: bookkeeping trace already applied")
+        return
+    if text.count(BOOK_ANCHOR) != 1:
+        sys.exit("ERROR: the selected_pair block does not look as expected in "
+                 "%s; libjuice has changed and this patch needs rewriting"
+                 % path)
+    io.open(path, "w", encoding="utf-8", newline="\n").write(
+        text.replace(BOOK_ANCHOR, BOOK_FIX))
+    print("libjuice: bookkeeping trace applied to %s" % path)
+
+
 def patch_conn_poll(root):
     path = os.path.join(root, "libdatachannel", "deps", "libjuice", "src",
                         "conn_poll.c")
@@ -270,6 +340,7 @@ def main():
         print("libjuice: PS5 bind patch already applied")
         patch_ice(root)
         patch_conn_poll(root)
+        patch_bookkeeping(root)
         return
     if text.count(ANCHOR) != 1:
         sys.exit("ERROR: udp_create_socket does not look as expected in %s; "
@@ -281,6 +352,7 @@ def main():
 
     patch_ice(root)
     patch_conn_poll(root)
+    patch_bookkeeping(root)
 
 
 if __name__ == "__main__":
