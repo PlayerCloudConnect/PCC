@@ -31,6 +31,7 @@
 #include <chiaki/log.h>
 
 #include "pcc_discovery.h"
+#include "pcc_psn.h"
 #include "pcc_regist.h"
 #include "pcc_session.h"
 #include "pcc_secret.h"
@@ -1341,6 +1342,32 @@ int main(void)
                 } else if (b == BTN_SQUARE && hv.n > 0) {
                     PccHost *h = &hv.hosts[hv.sel];
                     char st[200] = { 0 };
+                    if (!set.account_id[0] && set.npsso[0]) {
+                        /* Derive it rather than ask. The Account ID is a
+                         * function of the NPSSO, so asking the user to type
+                         * both was asking them to do a computer's job with a
+                         * controller - twenty-four base64 characters on an
+                         * on-screen keyboard, after sixty-four for the token.
+                         *
+                         * Only tried when an NPSSO is already set, and a
+                         * failure falls through to the manual entry below, so
+                         * nobody is worse off than before if Sony says no. */
+                        char derr[200] = { 0 };
+                        char acc[64] = { 0 };
+
+                        pcc_notify("Getting your Account ID from Sony...");
+                        if (pcc_psn_account_id_from_npsso(set.npsso, acc,
+                                                          sizeof acc,
+                                                          derr, sizeof derr)
+                            && acc[0]) {
+                            snprintf(set.account_id, sizeof set.account_id,
+                                     "%s", acc);
+                            pcc_settings_save(&set);
+                            pcc_notify("Account ID set from your NPSSO.");
+                        } else if (derr[0]) {
+                            pcc_notify(derr);
+                        }
+                    }
                     if (!set.account_id[0]) {
                         /* Pairing needs the Account ID; ask for it here rather
                          * than sending the user back to Settings. */
