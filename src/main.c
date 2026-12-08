@@ -31,6 +31,7 @@
 #include <chiaki/log.h>
 
 #include "pcc_discovery.h"
+#include "pcc_pair.h"
 #include "pcc_psn.h"
 #include "pcc_regist.h"
 #include "pcc_session.h"
@@ -1507,16 +1508,60 @@ int main(void)
                         settings_build_rows(&set, fItem, setLabelTx, setValueTx);
                     }
                 } else if (b == BTN_CROSS && setSel == SET_ROW_NPSSO) {
-                    /* Long to type on a D-pad, but it is a credential: it is
-                     * entered here and kept on the console, nowhere else. */
+                    /* Sixty-four characters on a D-pad character picker was
+                     * the worst part of setting this up, and it has to be
+                     * done again whenever the token expires. So offer the
+                     * phone first and keep the keyboard as the fallback: the
+                     * hand-off needs a second device on the network, and
+                     * where there is not one the old way still works. */
                     char tok[80] = { 0 };
+                    int done = 0;
+
                     snprintf(tok, sizeof tok, "%s", set.npsso);
-                    if (pcc_ui_entry(win, fItem, titleTx,
-                                     "PSN sign-in token (NPSSO) for cloud streaming",
-                                     PCC_CHARSET_TOKEN, 72, tok, sizeof tok)) {
+                    if (pcc_ui_confirm(win, fItem, titleTx,
+                                       "Send the token from your phone?",
+                                       "PCC shows a QR code and a PIN. {O} "
+                                       "for the on-screen keyboard instead.")) {
+                        char perr[200] = { 0 };
+
+                        if (pcc_pair_npsso_from_phone(win, fItem, titleTx,
+                                                      tok, sizeof tok,
+                                                      perr, sizeof perr)) {
+                            done = 1;
+                        } else if (perr[0]) {
+                            pcc_notify(perr);
+                        }
+                        s = SDL_GetWindowSurface(win);
+                    }
+                    if (!done) {
+                        done = pcc_ui_entry(win, fItem, titleTx,
+                                            "PSN sign-in token (NPSSO) for cloud streaming",
+                                            PCC_CHARSET_TOKEN, 72,
+                                            tok, sizeof tok);
+                    }
+                    if (done) {
                         snprintf(set.npsso, sizeof set.npsso, "%s", tok);
                         settings_dirty = 1;
                         settings_build_rows(&set, fItem, setLabelTx, setValueTx);
+
+                        /* While a fresh token is in hand, take the Account ID
+                         * too. It is derivable from this, the user is already
+                         * here, and it saves the pairing screen asking. */
+                        char acc[64] = { 0 };
+                        char derr[200] = { 0 };
+
+                        if (pcc_psn_account_id_from_npsso(set.npsso, acc,
+                                                          sizeof acc,
+                                                          derr, sizeof derr)
+                            && acc[0]) {
+                            snprintf(set.account_id, sizeof set.account_id,
+                                     "%s", acc);
+                            settings_build_rows(&set, fItem, setLabelTx,
+                                                setValueTx);
+                            pcc_notify("Token saved, Account ID set from it.");
+                        } else {
+                            pcc_notify("Token saved.");
+                        }
                     }
                 } else if (b == BTN_CIRCLE) {
                     if (settings_dirty) {
