@@ -1104,6 +1104,30 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
             }
         });
 
+        /* ICE state separately from peer state, because they now disagree in
+         * an informative way. libjuice reported "Candidate pair check
+         * succeeded" three seconds after connecting - ICE works - and the peer
+         * connection still never reached Connected, because between the two
+         * sits the DTLS handshake, and that is libdatachannel's own business,
+         * logged through plog, which crashes this title. This callback is the
+         * one window into which half is stuck that does not involve plog: ICE
+         * reaching Connected or Completed while the peer stays Connecting puts
+         * the fault squarely in DTLS. */
+        pc->onIceStateChange([](rtc::PeerConnection::IceState st) {
+            const char *name = "?";
+            switch (st) {
+            case rtc::PeerConnection::IceState::New:          name = "new"; break;
+            case rtc::PeerConnection::IceState::Checking:     name = "checking"; break;
+            case rtc::PeerConnection::IceState::Connected:    name = "connected"; break;
+            case rtc::PeerConnection::IceState::Completed:    name = "completed"; break;
+            case rtc::PeerConnection::IceState::Failed:       name = "failed"; break;
+            case rtc::PeerConnection::IceState::Disconnected: name = "disconnected"; break;
+            case rtc::PeerConnection::IceState::Closed:       name = "closed"; break;
+            }
+            std::printf("[PCC t=%lld] xcloud: ice state -> %s\n",
+                        xc_mono_ms(), name);
+        });
+
         Channels ch;
         rtc::DataChannelInit chat_init;
         chat_init.protocol = "chatV1";
@@ -1459,7 +1483,14 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
             }
 
             /* Nothing at all after twenty seconds is a failure, not patience. */
-            if (presented == 0 && SDL_GetTicks() - t0 > 20000) {
+            /* Forty-five seconds, not twenty. ICE now completes its first
+             * candidate pair check three seconds in, and the DTLS handshake
+             * after it still had not finished when the old limit expired -
+             * with every log line on this console costing most of a second,
+             * a handshake measured in round trips has very little room inside
+             * twenty. This is not a fix for a slow handshake, it is enough
+             * rope to see whether the handshake completes at all. */
+            if (presented == 0 && SDL_GetTicks() - t0 > 45000) {
                 break;
             }
             SDL_Delay(2);

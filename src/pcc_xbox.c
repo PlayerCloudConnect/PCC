@@ -227,6 +227,22 @@ long xc_http(const char *method, const char *url, const char *ctype,
      * was kept, and an eviction would reintroduce exactly that, at random,
      * on whichever request happened to need the slot. */
     curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 16L);
+    /* curl retires an idle connection after 118 seconds by default, and
+     * retiring one means closing it - the operation that costs two minutes on
+     * this console. The trace caught it doing exactly that in the middle of a
+     * stream:
+     *
+     *     Too old connection (123441 ms idle, max idle is 118000 ms),
+     *       disconnect it
+     *     shutting down connection #5
+     *
+     * and PCC froze. Keeping the handle fixed the cost of creating
+     * connections; this is the same problem arriving from the other end,
+     * because the pruning I avoided by raising MAXCONNECTS happens on a timer
+     * too. A day is simply longer than any session, and an idle connection
+     * costs nothing here but a descriptor. */
+    curl_easy_setopt(c, CURLOPT_MAXAGE_CONN, 86400L);
+    curl_easy_setopt(c, CURLOPT_MAXLIFETIME_CONN, 86400L);
     curl_easy_setopt(c, CURLOPT_DEBUGFUNCTION, xc_trace);
     curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
 #ifdef PCC_CURL_TRACE
@@ -325,6 +341,10 @@ long xc_gssv(const char *method, const char *url, const char *gstoken,
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, err);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "PCC/1.5 (PS5 homebrew)");
     curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 16L);
+    /* Same handle, same reason as xc_http: closing a connection costs two
+     * minutes here, so curl must not retire one on a timer mid-stream. */
+    curl_easy_setopt(c, CURLOPT_MAXAGE_CONN, 86400L);
+    curl_easy_setopt(c, CURLOPT_MAXLIFETIME_CONN, 86400L);
     curl_easy_setopt(c, CURLOPT_DEBUGFUNCTION, xc_trace);
     curl_easy_setopt(c, CURLOPT_VERBOSE, 1L);
 
