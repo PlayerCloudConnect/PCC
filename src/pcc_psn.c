@@ -83,22 +83,25 @@ typedef struct {
     const char *id_field;        /* "accountId" or "user_id" */
 } PsnFlow;
 
+/* The working one first, measured rather than assumed.
+ *
+ *     remoteplay authorize hop 1 -> HTTP 302   (a code)
+ *     remoteplay token           -> HTTP 200
+ *     remoteplay account info    -> HTTP 200, 401 bytes
+ *     remoteplay flow succeeded
+ *
+ * The app flow gets as far as a token and then its profile request fails
+ * outright - "account info -> HTTP 0, 0 bytes", a transport failure rather
+ * than a refusal - so trying it first cost four wasted requests and several
+ * seconds on every derivation. It stays as a fallback because it may be the
+ * one that survives Sony retiring the older endpoints, but it goes second.
+ */
 static const PsnFlow PSN_FLOWS[] = {
-    {
-        "app",
-        A_BASE "/authorize?access_type=offline&client_id=" A_CLIENT_ID
-               "&redirect_uri=com.scee.psxandroid.scecompcall%3A%2F%2Fredirect"
-               "&response_type=code"
-               "&scope=psn%3Amobile.v2.core%20psn%3Aclientapp",
-        A_BASE "/token",
-        A_CLIENT_ID, A_CLIENT_SECRET, A_REDIRECT,
-        A_PROFILE, "accountId"
-    },
     {
         /* Straight at ca.account.sony.com, because that is where Sony sent
          * us. Asking the other host produced a 302 to exactly this URL with
          * the parameters intact - not an error, a host bounce - which is also
-         * why psn_code now follows redirects itself. */
+         * why psn_code follows redirects itself. */
         "remoteplay",
         "https://ca.account.sony.com/api/v1/oauth/authorize"
                "?service_entity=urn:service-entity:psn"
@@ -110,6 +113,16 @@ static const PsnFlow PSN_FLOWS[] = {
         B_BASE "/token",
         B_CLIENT_ID, B_CLIENT_SECRET, B_REDIRECT,
         NULL, "user_id"
+    },
+    {
+        "app",
+        A_BASE "/authorize?access_type=offline&client_id=" A_CLIENT_ID
+               "&redirect_uri=com.scee.psxandroid.scecompcall%3A%2F%2Fredirect"
+               "&response_type=code"
+               "&scope=psn%3Amobile.v2.core%20psn%3Aclientapp",
+        A_BASE "/token",
+        A_CLIENT_ID, A_CLIENT_SECRET, A_REDIRECT,
+        A_PROFILE, "accountId"
     },
 };
 
