@@ -30,8 +30,10 @@
 /* For probe_ice_prereqs below: the two things libjuice needs before it can
  * offer a host candidate - this console's own addresses, and a UDP socket. */
 #include <cerrno>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <sys/ioctl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -793,7 +795,32 @@ static void probe_ice_prereqs(void)
     }
 
     /* The socket libjuice binds, built the way patch-libjuice.py builds it:
-     * IPv6 first and dual-stack, IPv4 as the fallback. */
+     * IPv6 first and dual-stack, IPv4 as the fallback - and then the step it
+     * actually dies on. libjuice switches the socket to non-blocking with
+     * ioctl(FIONBIO) and this console answers EACCES. fcntl(F_SETFL) is meant
+     * to be the way round that, so both are tried here, on the real thing, in
+     * the order that matters. If neither works on a UDP socket then
+     * non-blocking is simply not available to a title that way, and the fix
+     * has to be somewhere else entirely. */
+    auto probe_nonblock = [](int fd, const char *who) {
+        int one = 1;
+        errno = 0;
+        int rc = ioctl(fd, FIONBIO, &one);
+        std::printf("[PCC] ice: %s FIONBIO via ioctl -> %d, errno=%d\n",
+                    who, rc, rc < 0 ? errno : 0);
+
+        errno = 0;
+        int fl = fcntl(fd, F_GETFL, 0);
+        std::printf("[PCC] ice: %s F_GETFL -> %d, errno=%d\n",
+                    who, fl, fl < 0 ? errno : 0);
+        if (fl >= 0) {
+            errno = 0;
+            int sr = fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            std::printf("[PCC] ice: %s F_SETFL O_NONBLOCK -> %d, errno=%d\n",
+                        who, sr, sr < 0 ? errno : 0);
+        }
+    };
+
     int s6 = socket(AF_INET6, SOCK_DGRAM, 0);
     std::printf("[PCC] ice: IPv6 dgram socket -> %d, errno=%d\n",
                 s6, s6 < 0 ? errno : 0);
@@ -805,6 +832,7 @@ static void probe_ice_prereqs(void)
         int rc = bind(s6, (struct sockaddr *)&any6, sizeof any6);
         std::printf("[PCC] ice: IPv6 wildcard bind -> %d, errno=%d\n",
                     rc, rc < 0 ? errno : 0);
+        probe_nonblock(s6, "IPv6");
         close(s6);
     }
 
@@ -819,6 +847,7 @@ static void probe_ice_prereqs(void)
         int rc = bind(s4, (struct sockaddr *)&any4, sizeof any4);
         std::printf("[PCC] ice: IPv4 wildcard bind -> %d, errno=%d\n",
                     rc, rc < 0 ? errno : 0);
+        probe_nonblock(s4, "IPv4");
         close(s4);
     }
 }

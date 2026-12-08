@@ -463,11 +463,22 @@ __wrap_ioctl(int fd, unsigned long req, ...)
     }
     saved = errno;
 
+    /* Logged, because the first version of this was silent and a failed
+     * translation is indistinguishable from an absent one: both leave
+     * libjuice printing the same "errno=13". libjuice's udp.c.o references
+     * plain ioctl, so the interposition does reach it - which means a
+     * repeated errno=13 after this went in was the fallback failing, not the
+     * wrap missing, and there was no way to tell from the log. Rare enough to
+     * be free: only a FIONBIO the kernel has already refused gets here. */
+    want = *(int *)arg;
+    printf("[PCC:ioctl] FIONBIO fd=%d want=%d refused errno=%d, trying "
+           "fcntl\n", fd, want, saved);
+
     /* fcntl here is this file's own wrapper, which forwards F_GETFL and
      * F_SETFL to the real call untouched. */
-    want = *(int *)arg;
     flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) {
+        printf("[PCC:ioctl]   F_GETFL failed, errno=%d\n", errno);
         errno = saved;
         return rc;
     }
@@ -477,9 +488,11 @@ __wrap_ioctl(int fd, unsigned long req, ...)
         flags &= ~O_NONBLOCK;
     }
     if (fcntl(fd, F_SETFL, flags) < 0) {
+        printf("[PCC:ioctl]   F_SETFL failed, errno=%d\n", errno);
         errno = saved;
         return rc;
     }
+    printf("[PCC:ioctl]   fcntl did it\n");
     return 0;
 }
 
