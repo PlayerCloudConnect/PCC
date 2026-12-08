@@ -658,7 +658,36 @@ __wrap_pipe2(int *fds, int flags)
         errno = EFAULT;
         return -1;
     }
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+    /* SOCK_NONBLOCK at creation, not O_NONBLOCK afterwards, and this is the
+     * whole fix for the Xbox Cloud deadlock.
+     *
+     * libjuice drains its interrupt pipe with
+     *
+     *     while (read(interrupt_pfd->fd, &dummy, 1) > 0) { }
+     *
+     * which only terminates on a non-blocking descriptor, where the read that
+     * finds it empty returns EAGAIN. libjuice arranges that with
+     * fcntl(pipefds[i], F_SETFL, O_NONBLOCK) and does not check the result -
+     * reasonably, since that call does not fail on any other platform. Here it
+     * returns EACCES: a title cannot write the file-status flags at all, which
+     * is measured in probe_ice_prereqs and is why __wrap_fcntl can only answer
+     * F_SETFL when the flags already match.
+     *
+     * So the descriptor stayed blocking, and the second read of the drain loop
+     * never returned. The log of that is unmistakable: two "Entering poll" /
+     * "Leaving poll" pairs, one "Bookkeeping...", and then the connections
+     * thread stops dead inside conn_poll_process without ever reaching
+     * "Leaving connections thread" - so no connectivity check is ever sent,
+     * and PCC reports no path to a service that was waiting for one.
+     *
+     * The flag can only be set when the socket is made, so it is set here. For
+     * every caller in this binary that is also what they want: libjuice and
+     * curl both ask for O_NONBLOCK immediately afterwards, and that call now
+     * finds the flag already set and succeeds. A blocking pipe is not
+     * obtainable either way on this console, so nothing is being taken away.
+     */
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) != 0
+        && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
         return -1;
     }
 

@@ -808,7 +808,31 @@ static void probe_ice_prereqs(void)
         std::printf("[PCC] ice: pipe() failed, errno=%d - libjuice's poll "
                     "registry cannot start without it\n", errno);
     } else {
-        std::printf("[PCC] ice: pipe() ok -> fds %d,%d\n", pfd[0], pfd[1]);
+        /* O_NONBLOCK on both ends is what matters, not that the pipe exists.
+         * libjuice's drain loop reads until a read fails, so a blocking read
+         * end hangs its connections thread for ever - and it cannot be fixed
+         * afterwards, because F_SETFL is refused here. 0x4 is O_NONBLOCK on
+         * FreeBSD. */
+        int f0 = fcntl(pfd[0], F_GETFL, 0);
+        int f1 = fcntl(pfd[1], F_GETFL, 0);
+        std::printf("[PCC] ice: pipe() ok -> fds %d,%d  flags 0x%x/0x%x  "
+                    "nonblock %s/%s\n",
+                    pfd[0], pfd[1], f0, f1,
+                    (f0 >= 0 && (f0 & O_NONBLOCK)) ? "yes" : "NO",
+                    (f1 >= 0 && (f1 & O_NONBLOCK)) ? "yes" : "NO");
+
+        /* And the behaviour itself: a read of an empty pipe must fail rather
+         * than wait. Only attempted when the flags above say it will - if they
+         * said NO, this would hang, and that line would be the last thing in
+         * the log. */
+        if (f0 >= 0 && (f0 & O_NONBLOCK)) {
+            char d;
+            errno = 0;
+            ssize_t r = read(pfd[0], &d, 1);
+            std::printf("[PCC] ice: read of an empty pipe -> %d, errno=%d "
+                        "(want -1 with EAGAIN=35)\n",
+                        (int)r, r < 0 ? errno : 0);
+        }
         close(pfd[0]);
         close(pfd[1]);
     }
