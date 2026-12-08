@@ -155,7 +155,38 @@ redirect_stdio(void)
             continue;
         }
         clearerr(stdout);
-        setvbuf(stdout, NULL, _IONBF, 0);
+
+        /* Buffered, and this is a correctness change rather than a tidy-up.
+         *
+         * Unbuffered meant one write syscall per line, and a write to /data
+         * on this console costs most of a second. Measured on five log lines
+         * that between them handle a single STUN packet:
+         *
+         *     t=12923337 Received STUN datagram
+         *     t=12925216 Ignoring unknown optional STUN attribute
+         *     t=12931980 STUN entry 0 pair matching incoming address
+         *     t=12933859 Received STUN Binding request
+         *     t=12939622 Sending STUN Binding response
+         *
+         * Sixteen seconds for one packet. ICE nomination needs several round
+         * trips after the first successful check, so at that rate it never
+         * happens: libjuice's agent stayed in "connecting" and never reached
+         * connected, no matter how much rope PCC's give-up timer allowed.
+         * That is a protocol broken by its own instrumentation - the same
+         * fault as the curl trace costing nine seconds a request, arriving a
+         * third time.
+         *
+         * The answer is not less logging, which has twice now hidden the
+         * thing being looked for. It is to make a line cheap: a 64 KiB
+         * buffer turns several hundred lines into one write.
+         *
+         * The cost is the tail of the log after a hard crash. stderr therefore
+         * stays unbuffered, since a fatal message goes there, and the places
+         * where losing the last lines would actually matter - stage changes,
+         * state transitions, a caught exception - flush by hand. Those are
+         * rare enough that a syscall each is free.
+         */
+        setvbuf(stdout, NULL, _IOFBF, 65536);
 
         if (freopen(paths[i], "a", stderr) != NULL) {
             clearerr(stderr);

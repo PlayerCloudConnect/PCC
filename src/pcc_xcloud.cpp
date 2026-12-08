@@ -116,6 +116,11 @@ static void say(const char *fmt, ...)
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     std::printf("[PCC t=%lld] xcloud: %s\n", xc_mono_ms(), line);
+    /* stdout is buffered now (see redirect_stdio in main.c): a write to /data
+     * costs most of a second, which was breaking ICE. Stage lines are rare,
+     * so these flush by hand and the log still ends somewhere useful if the
+     * app dies. */
+    std::fflush(stdout);
     if (g_progress) {
         g_progress(g_progress_user, line);
     }
@@ -1095,6 +1100,7 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
             }
             std::printf("[PCC t=%lld] xcloud: peer state -> %s\n",
                         xc_mono_ms(), name);
+            std::fflush(stdout);
 
             if (st == rtc::PeerConnection::State::Connected) {
                 connected = true;
@@ -1126,6 +1132,7 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
             }
             std::printf("[PCC t=%lld] xcloud: ice state -> %s\n",
                         xc_mono_ms(), name);
+            std::fflush(stdout);
         });
 
         Channels ch;
@@ -1535,6 +1542,7 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
          * the one line never written down - and I spent four launches
          * inferring it from where the session DELETE appeared. */
         std::printf("[PCC] xcloud: EXCEPTION: %s\n", ex.what());
+        std::fflush(stdout);
         snprintf(status, statussz, "Streaming stopped: %.120s", ex.what());
         if (str.dec_ready) {
             chiaki_ffmpeg_decoder_fini(&str.dec);
