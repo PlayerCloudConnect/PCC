@@ -611,6 +611,29 @@ static int stream_run(ChiakiLog *log, ChiakiConnectInfo *info, ChiakiCodec codec
             int32_t frames_lost = 0;
             ChiakiFfmpegFrame ff = chiaki_ffmpeg_decoder_pull_frame(&decoder, &frames_lost);
             lost_total += frames_lost;
+
+            /* Drain to the newest frame rather than one per pass. One pull an
+             * iteration let the decoder get ahead, and its answer is to throw
+             * a decoded frame away to make room - "AVCodec internal buffer is
+             * full, dropping a decoded frame to push new packet", eighteen
+             * times in one session here. Presenting the backlog would be
+             * worse than dropping it: those frames are stale, and showing them
+             * in order only adds latency to a live stream. The lost count
+             * still accumulates, so the stats overlay does not start lying.
+             * Bounded, so a runaway decoder cannot starve this loop. */
+            for (int extra = 0; ff.frame && extra < 3; extra++) {
+                int32_t more_lost = 0;
+                ChiakiFfmpegFrame nx =
+                    chiaki_ffmpeg_decoder_pull_frame(&decoder, &more_lost);
+
+                if (!nx.frame) {
+                    break;
+                }
+                lost_total += more_lost;
+                av_frame_free(&ff.frame);
+                ff = nx;
+            }
+
             if (ff.frame) {
                 last_w = ff.frame->width;
                 last_h = ff.frame->height;

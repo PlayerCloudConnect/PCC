@@ -1167,6 +1167,34 @@ int main(void)
     /* Before anything reads a credential: move every old-format file to a
      * derived key while the shared key file is still there. */
     pcc_secret_migrate_all();
+
+    /* If anything on disk was written under a PIN, ask for it before a single
+     * credential is read.
+     *
+     * Order matters: without this, every PIN-mode file fails to authenticate
+     * and gets reported as damaged or tampered with, which is both alarming
+     * and wrong. The hosts were loaded long before the window existed, so
+     * they are loaded again now that there is a key - that second load is the
+     * whole reason this sits here rather than beside the first one. */
+    if (pcc_secret_pin_needed() && !pcc_secret_have_pin()) {
+        char pin[16] = { 0 };
+
+        if (pcc_ui_entry(win, fItem, titleTx,
+                         "Your PCC PIN - unlocks saved pairings and sign-ins",
+                         PCC_CHARSET_DIGITS, 8, pin, sizeof pin)
+            && pin[0]) {
+            pcc_secret_set_pin(pin);
+            pcc_hosts_load(&store);
+            xv.stored = xc_auth_have_stored();
+            pcc_notify(store.count > 0
+                           ? "Unlocked."
+                           : "Nothing opened with that PIN - check it in "
+                             "Settings, or pair again.");
+        } else {
+            pcc_notify("Skipped. Saved pairings stay locked this session.");
+        }
+    }
+
     int setSel = 0;
     int settings_dirty = 0;
 
@@ -1400,19 +1428,40 @@ int main(void)
                                          "Paired, but the host list is full (max %d)",
                                          PCC_HOSTS_MAX);
                             } else if (pcc_hosts_save(&store) != 0) {
-                                /* Not a file problem, whatever the old wording
-                                 * said. hosts.dat is only a legacy path; the
-                                 * store is pcc_secret, and as a native app it
-                                 * refuses because sceKernelGetOpenPsId leaves
-                                 * a title with no console id to key on.
-                                 * Naming the real cause matters, because the
-                                 * pairing itself worked and will work again -
-                                 * it simply cannot be remembered. */
-                                snprintf(st, sizeof st,
-                                         "Paired - but not saved: this console "
-                                         "will not identify itself to a native "
-                                         "app, so there is no key to encrypt "
-                                         "it with");
+                                /* The pairing worked; it is the saving that
+                                 * cannot happen, because a native app gets no
+                                 * console id to key the store with. Ask for a
+                                 * PIN here rather than reporting a dead end:
+                                 * this is the moment the user has something
+                                 * worth keeping, and it is cheaper to ask now
+                                 * than to make them pair again next launch. */
+                                if (!pcc_secret_can_store()
+                                    && pcc_ui_confirm(win, fItem, titleTx,
+                                           "Choose a PIN so this is remembered?",
+                                           "This console gives a native app no "
+                                           "id to encrypt with. A PIN is "
+                                           "weaker, and you enter it each "
+                                           "launch.")) {
+                                    char pin[16] = { 0 };
+
+                                    if (pcc_ui_entry(win, fItem, titleTx,
+                                                     "A PIN for PCC - 4 to 8 digits",
+                                                     PCC_CHARSET_DIGITS, 8,
+                                                     pin, sizeof pin)
+                                        && strlen(pin) >= 4) {
+                                        pcc_secret_set_pin(pin);
+                                    }
+                                    s = SDL_GetWindowSurface(win);
+                                }
+                                if (pcc_hosts_save(&store) == 0) {
+                                    snprintf(st, sizeof st,
+                                             "Paired and saved");
+                                } else {
+                                    snprintf(st, sizeof st,
+                                             "Paired - but not saved: no "
+                                             "console id and no PIN, so there "
+                                             "is no key to encrypt it with");
+                                }
                             }
                             host_view_build_rows(&hv, &store, fItem);
                             /* A new console can change what is on offer. */

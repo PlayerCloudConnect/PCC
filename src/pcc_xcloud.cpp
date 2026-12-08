@@ -1447,7 +1447,7 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
         Uint32 t0 = SDL_GetTicks();
         Uint32 last_keepalive = t0, last_input = 0, combo_since = 0;
         Uint32 last_vidlog = t0;
-        unsigned vid_pulls = 0, vid_got = 0, vid_blitfail = 0;
+        unsigned vid_pulls = 0, vid_got = 0, vid_blitfail = 0, vid_stale = 0;
         uint32_t seq = 0;
         int quit = 0;
 
@@ -1496,6 +1496,34 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
                 int32_t lost = 0;
                 ChiakiFfmpegFrame ff =
                     chiaki_ffmpeg_decoder_pull_frame(&str.dec, &lost);
+
+                /* Drain to the newest frame rather than presenting one per
+                 * pass.
+                 *
+                 * One pull per iteration let the decoder get ahead, and its
+                 * answer to that is to throw a decoded frame away to make
+                 * room: "AVCodec internal buffer is full, dropping a decoded
+                 * frame to push new packet", eighteen times in a Remote Play
+                 * session.
+                 *
+                 * Presenting the backlog would be worse than dropping it -
+                 * these are stale frames, and showing them in order just adds
+                 * latency to a live stream. So take the newest and free the
+                 * rest. Bounded, because an unbounded drain would starve the
+                 * rest of this loop if the decoder ever ran away. */
+                for (int extra = 0; ff.frame && extra < 3; extra++) {
+                    int32_t more_lost = 0;
+                    ChiakiFfmpegFrame nx =
+                        chiaki_ffmpeg_decoder_pull_frame(&str.dec, &more_lost);
+
+                    if (!nx.frame) {
+                        break;
+                    }
+                    av_frame_free(&ff.frame);
+                    ff = nx;
+                    vid_stale++;
+                }
+
                 if (ff.frame) {
                     vid_got++;
                     int blit = pcc_video_blit(&vid, ff.frame, ui->win);
@@ -1523,9 +1551,9 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
             if (now - last_vidlog >= 1000) {
                 last_vidlog = now;
                 std::printf("[PCC t=%lld] xcloud: video cb=%u pulls=%u "
-                            "frames=%u blitfail=%u presented=%d\n",
+                            "frames=%u stale=%u blitfail=%u presented=%d\n",
                             xc_mono_ms(), g_frame_cb.load(), vid_pulls,
-                            vid_got, vid_blitfail, presented);
+                            vid_got, vid_stale, vid_blitfail, presented);
                 std::fflush(stdout);
             }
 

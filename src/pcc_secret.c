@@ -93,16 +93,126 @@ void pcc_state_read_path(const char *name, char *out, size_t outsz)
  * not something guessable, so there is nothing for an iterated KDF to slow
  * down. The label keeps this key distinct from anything else that might one
  * day derive from the same id. */
+/* --- the PIN, for when the console will not identify itself --------------
+ *
+ * As a native app sceKernelGetOpenPsId gives a title nothing, so there was no
+ * key and pcc_secret refused to store anything. Correct, and it cost every
+ * pairing and every token on each launch: "Paired - but not saved".
+ *
+ * A PIN the user chooses is the honest alternative. It is weaker than a
+ * 16-byte console id and this says so rather than pretending otherwise: six
+ * digits is a million possibilities. What makes it worth having is that the
+ * attack needs the file, which means already being on the network with read
+ * access to /data/pcc - and that PBKDF2 makes each guess expensive. 200,000
+ * rounds of HMAC-SHA-256 puts a full sweep of a six-digit space in the region
+ * of 2e11 hashes, which is hours of dedicated hardware for one console's
+ * registration keys, not seconds.
+ *
+ * The alternative considered and rejected: keying on the console's MAC
+ * address, which getifaddrs does give a title. It is a per-console value, but
+ * it is broadcast to the whole network by design, so anyone positioned to read
+ * the file already knows it. That is not a key, it is an obfuscation, and
+ * calling it encryption would be a lie told in a comment.
+ *
+ * Files say which key opened them, by magic, so a console that starts
+ * answering again reads its old files without a PIN and vice versa.
+ */
+#define PIN_MAGIC   "PCCSECP1"
+#define PIN_ROUNDS  200000
+
+static char g_pin[32];
+
+void pcc_secret_set_pin(const char *pin)
+{
+    if (pin && *pin) {
+        snprintf(g_pin, sizeof g_pin, "%s", pin);
+    } else {
+        memset(g_pin, 0, sizeof g_pin);
+    }
+}
+
+int pcc_secret_have_pin(void)
+{
+    return g_pin[0] != '\0';
+}
+
+/* Is there a PIN-mode file on disk? If so a PIN must be asked for at startup,
+ * and a read failing is "wrong PIN", not "damaged". Checked by reading the
+ * magic of each name PCC keeps rather than scanning the directory, because
+ * that is the complete list and it is three entries long. */
+int pcc_secret_pin_needed(void)
+{
+    static const char *const names[] = { "hosts", "xbox", "steam" };
+
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        char path[256];
+        uint8_t magic[MAGIC_LEN];
+        int fd;
+
+        snprintf(path, sizeof path, "%s/%s.enc", PCC_SECRET_DIR, names[i]);
+        fd = open(path, O_RDONLY);
+        if (fd < 0) {
+            continue;
+        }
+        if (read(fd, magic, MAGIC_LEN) == MAGIC_LEN
+            && memcmp(magic, PIN_MAGIC, MAGIC_LEN) == 0) {
+            close(fd);
+            return 1;
+        }
+        close(fd);
+    }
+    return 0;
+}
+
+static int derive_key_from_pin(const uint8_t salt[SALT_LEN],
+                               uint8_t key[KEY_LEN])
+{
+    if (!g_pin[0]) {
+        return -1;
+    }
+    if (PKCS5_PBKDF2_HMAC(g_pin, (int)strlen(g_pin), salt, SALT_LEN,
+                          PIN_ROUNDS, EVP_sha256(), KEY_LEN, key) != 1) {
+        printf("[PCC] secret: PIN key derivation failed\n");
+        return -1;
+    }
+    return 0;
+}
+
+/* Which derivation a write should use, and therefore which magic the file
+ * gets. The console id is always preferred: it is stronger and needs nothing
+ * from the user. */
+static int console_id_available(void)
+{
+    uint8_t psid[16];
+    int any = 0;
+
+    memset(psid, 0, sizeof psid);
+    if (sceKernelGetOpenPsId(psid) != 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof psid; i++) {
+        any |= psid[i];
+    }
+    return any != 0;
+}
+
+int pcc_secret_can_store(void)
+{
+    return console_id_available() || g_pin[0] != '\0';
+}
+
 static int derive_key(const uint8_t salt[SALT_LEN], uint8_t key[KEY_LEN])
 {
     uint8_t psid[16];
     memset(psid, 0, sizeof psid);
     pcc_diag("secret", "derive_key: asking the console for its id");
     if (sceKernelGetOpenPsId(psid) != 0) {
-        pcc_diag("secret", "derive_key: console id refused - credentials "
-                           "will not be stored");
-        printf("[PCC] secret: the console would not identify itself - "
-               "refusing to store credentials weakly\n");
+        pcc_diag("secret", "derive_key: console id refused - trying the PIN");
+        if (derive_key_from_pin(salt, key) == 0) {
+            return 0;
+        }
+        printf("[PCC] secret: no console id and no PIN - refusing to store "
+               "credentials weakly\n");
         return -1;
     }
 
@@ -113,7 +223,13 @@ static int derive_key(const uint8_t salt[SALT_LEN], uint8_t key[KEY_LEN])
         any |= psid[i];
     }
     if (!any) {
-        printf("[PCC] secret: console id came back empty - refusing\n");
+        /* All zeroes is not an identity either: deriving from it would give
+         * every console the same key. The PIN is the fallback here too. */
+        if (derive_key_from_pin(salt, key) == 0) {
+            return 0;
+        }
+        printf("[PCC] secret: console id came back empty and no PIN set - "
+               "refusing\n");
         return -1;
     }
 
@@ -174,6 +290,12 @@ int pcc_secret_write(const char *name, const void *data, size_t len)
         return -1;
     }
 
+    /* The magic records which key opened the file, so a read never has to
+     * guess - and so a console that starts answering again can still open
+     * what it wrote under a PIN, and the other way round. derive_key prefers
+     * the console id, so this asks the same question it did. */
+    const char *magic = console_id_available() ? MAGIC : PIN_MAGIC;
+
     uint8_t nonce[NONCE_LEN];
     if (sceRandomGetRandomNumber(nonce, sizeof nonce) != 0) {
         /* A repeated nonce under the same key breaks GCM badly, so this is
@@ -199,7 +321,7 @@ int pcc_secret_write(const char *name, const void *data, size_t len)
         /* The magic is authenticated but not encrypted, so a file from a
          * different version is rejected by the tag rather than decrypted
          * into nonsense. */
-        && EVP_EncryptUpdate(ctx, NULL, &outl, (const uint8_t *)MAGIC,
+        && EVP_EncryptUpdate(ctx, NULL, &outl, (const uint8_t *)magic,
                              MAGIC_LEN) == 1
         && EVP_EncryptUpdate(ctx, cipher, &outl, data, (int)len) == 1) {
         total = outl;
@@ -228,7 +350,7 @@ int pcc_secret_write(const char *name, const void *data, size_t len)
         printf("[PCC] secret: cannot write %s: %s\n", path, strerror(errno));
         return -1;
     }
-    int ok = write(fd, MAGIC, MAGIC_LEN) == MAGIC_LEN
+    int ok = write(fd, magic, MAGIC_LEN) == MAGIC_LEN
              && write(fd, salt, SALT_LEN) == SALT_LEN
              && write(fd, nonce, NONCE_LEN) == NONCE_LEN
              && write(fd, tag, TAG_LEN) == TAG_LEN
@@ -261,7 +383,9 @@ long pcc_secret_read(const char *name, void *out, size_t outsz)
         printf("[PCC] secret: %s has no usable header\n", path);
         return -1;
     }
-    if (memcmp(magic, MAGIC, MAGIC_LEN) == 0) {
+    int pin_mode = 0;
+    if (memcmp(magic, MAGIC, MAGIC_LEN) == 0
+        || (pin_mode = (memcmp(magic, PIN_MAGIC, MAGIC_LEN) == 0))) {
         if (read(fd, salt, SALT_LEN) != SALT_LEN) {
             close(fd);
             return -1;
@@ -305,9 +429,20 @@ long pcc_secret_read(const char *name, void *out, size_t outsz)
         free(cipher);
         return -1;
     }
-    if (!legacy && derive_key(salt, key) != 0) {
-        free(cipher);
-        return -1;
+    /* The file names its own key source, so this does not guess: a PIN-mode
+     * file is opened with the PIN even on a console that would answer, and a
+     * console-id file is opened with the id even when a PIN is set. */
+    if (!legacy) {
+        int kerr = pin_mode ? derive_key_from_pin(salt, key)
+                            : derive_key(salt, key);
+
+        if (kerr != 0) {
+            free(cipher);
+            if (pin_mode && !g_pin[0]) {
+                printf("[PCC] secret: %s needs the PIN you chose\n", path);
+            }
+            return -1;
+        }
     }
 
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
@@ -319,7 +454,8 @@ long pcc_secret_read(const char *name, void *out, size_t outsz)
         && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, NONCE_LEN, NULL) == 1
         && EVP_DecryptInit_ex(ctx, NULL, NULL, key, nonce) == 1
         && EVP_DecryptUpdate(ctx, NULL, &outl,
-                             (const uint8_t *)(legacy ? LEGACY_MAGIC : MAGIC),
+                             (const uint8_t *)(legacy ? LEGACY_MAGIC
+                                               : pin_mode ? PIN_MAGIC : MAGIC),
                              MAGIC_LEN) == 1
         && EVP_DecryptUpdate(ctx, out, &outl, cipher, (int)clen) == 1) {
         total = outl;

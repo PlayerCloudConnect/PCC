@@ -71,6 +71,34 @@ int pcc_state_write_path(const char *name, char *out, size_t outsz);
  * can fopen it and read a failure as "nothing saved yet". */
 void pcc_state_read_path(const char *name, char *out, size_t outsz);
 
+/* --- the PIN ------------------------------------------------------------
+ *
+ * The key normally comes from sceKernelGetOpenPsId, which a native title does
+ * not get - so without this, nothing can be stored and every pairing and
+ * token has to be redone each launch.
+ *
+ * A PIN is weaker than a 16-byte console id and this says so plainly: six
+ * digits is a million possibilities. What makes it worth having is that an
+ * attacker needs the file first, which means read access to /data/pcc, and
+ * that each guess costs 200,000 rounds of PBKDF2-HMAC-SHA-256. Keying on the
+ * console's MAC address was considered and rejected: a title can read it, but
+ * it is broadcast to the whole network, so anyone able to read the file
+ * already knows it - that is obfuscation, not a key.
+ *
+ * Give it the PIN before reading or writing. Files record which key opened
+ * them, so console-id files and PIN files coexist.
+ */
+void pcc_secret_set_pin(const char *pin);
+int  pcc_secret_have_pin(void);
+
+/* Whether a key can be derived at all right now - i.e. whether storing will
+ * work. Lets a caller ask for a PIN before doing something it cannot save. */
+int pcc_secret_can_store(void);
+
+/* Whether anything already stored was written under a PIN, so a caller knows
+ * to ask for one at startup rather than reporting the files as damaged. */
+int pcc_secret_pin_needed(void);
+
 /* Store `len` bytes under `name`. Returns 0 on success. */
 int pcc_secret_write(const char *name, const void *data, size_t len);
 
