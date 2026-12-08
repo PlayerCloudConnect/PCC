@@ -101,3 +101,14 @@ juice_set_log_level
 # and only after the real ioctl has been tried. Every other request, including
 # SIOCGIFCONF, is forwarded untouched. See native/support.c.
 ioctl
+
+# read, so that O_NONBLOCK means something. This console reports the flag as
+# set, refuses to change it, and blocks anyway - measured on a socketpair made
+# with SOCK_NONBLOCK, flags 0x6 on both ends, and a read of it while empty
+# never returned. Every library that uses the flag to avoid blocking is wrong
+# here: libjuice's drain loop never stopped, so no ICE check was ever sent, and
+# OpenSSL's SSL_shutdown blocks waiting for close_notify, which is why closing
+# a connection costs two minutes and why a mid-stream shutdown freezes PCC.
+# MSG_DONTWAIT IS honoured per call, so a read of a descriptor that claims to
+# be non-blocking is served by recv with that flag. See native/support.c.
+read

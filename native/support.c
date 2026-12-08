@@ -641,6 +641,65 @@ __wrap_ioctl(int fd, unsigned long req, ...)
     return 0;
 }
 
+/* --- read, so that O_NONBLOCK means something -----------------------------
+ *
+ * This console reports O_NONBLOCK as set, refuses every attempt to change it,
+ * and then blocks anyway. Measured: a socketpair created with SOCK_NONBLOCK
+ * reports flags 0x6 on both ends - O_RDWR | O_NONBLOCK - and a read of it
+ * while empty never returns.
+ *
+ * Every library that uses the flag to avoid blocking is therefore wrong here,
+ * and each one fails in its own way:
+ *
+ *   - libjuice's interrupt drain loop reads until a read fails, so it never
+ *     stopped, and no ICE connectivity check was ever sent. Patched at the
+ *     call site in scripts/patch-libjuice.py.
+ *   - OpenSSL's SSL_shutdown waits for the peer's close_notify with a read it
+ *     expects to return EAGAIN. It blocks instead, which is why closing a
+ *     connection costs about two minutes here, why curl_easy_cleanup did, and
+ *     why PCC freezes when curl decides a kept connection is dead and shuts
+ *     it down mid-stream:
+ *
+ *         Connection 2 seems to be dead
+ *         shutting down connection #5
+ *
+ * Patching each library in turn does not scale, so this fixes the primitive.
+ * MSG_DONTWAIT is honoured per call even though the descriptor flag is not -
+ * measured, errno 35 on an empty socketpair - so a read of a descriptor that
+ * claims to be non-blocking is served by recv with that flag, which is the
+ * same request made in the way this console answers.
+ *
+ * Only when the flag is actually set: a blocking read is what a blocking
+ * descriptor's owner asked for and still gets the real call. ENOTSOCK sends it
+ * back to the real read, which is how regular files - fonts, the settings
+ * file, every intro frame - are unaffected. The extra F_GETFL is one syscall
+ * on a path that carries no media: video and audio arrive through recvfrom on
+ * the UDP socket, not through read.
+ */
+ssize_t __real_read(int fd, void *buf, size_t n);
+ssize_t __wrap_read(int fd, void *buf, size_t n);
+
+ssize_t
+__wrap_read(int fd, void *buf, size_t n)
+{
+    int flags = __real_fcntl(fd, F_GETFL, (void *)0);
+
+    if (flags >= 0 && (flags & O_NONBLOCK)) {
+        ssize_t rc = recv(fd, buf, n, MSG_DONTWAIT);
+
+        if (rc >= 0) {
+            return rc;
+        }
+        /* Not a socket, so recv cannot serve it; the real read is all there
+         * is. Anything else - EAGAIN above all - is the honest answer and is
+         * passed straight back. */
+        if (errno != ENOTSOCK && errno != EOPNOTSUPP) {
+            return rc;
+        }
+    }
+    return __real_read(fd, buf, n);
+}
+
 int __wrap_pipe(int *fds);
 int __wrap_pipe2(int *fds, int flags);
 
