@@ -1500,6 +1500,27 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
             if (presented == 0 && SDL_GetTicks() - t0 > 45000) {
                 break;
             }
+
+            /* Twice a second, flush the log.
+             *
+             * Buffering stdout was necessary - a write per line costs most of
+             * a second here and broke ICE outright - but it swallowed the
+             * diagnosis along with the cost. The run that followed ended on
+             * "connecting", because that is a stage line and flushes, while
+             * everything libjuice printed afterwards sat unread in the buffer
+             * and was lost when the app was closed.
+             *
+             * Two writes a second is nothing, and it bounds what can be lost
+             * to half a second of log. */
+            {
+                static Uint32 last_flush;
+                Uint32 now_ms = SDL_GetTicks();
+
+                if (now_ms - last_flush >= 500) {
+                    last_flush = now_ms;
+                    std::fflush(stdout);
+                }
+            }
             SDL_Delay(2);
         }
 
