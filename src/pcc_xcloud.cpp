@@ -35,6 +35,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <time.h>
 #include <netinet/in.h>
@@ -810,6 +811,50 @@ static void probe_ice_prereqs(void)
         std::printf("[PCC] ice: pipe() ok -> fds %d,%d\n", pfd[0], pfd[1]);
         close(pfd[0]);
         close(pfd[1]);
+    }
+
+    /* Are recursive mutexes actually recursive here?
+     *
+     * libjuice creates its registry mutex with MUTEX_RECURSIVE (conn.c:80) and
+     * depends on it: the poll thread holds that mutex inside
+     * conn_poll_process and then calls agent_conn_update, which takes
+     * conn_lock on the same mutex from the same thread. If the recursive
+     * attribute is not honoured, the second lock blocks for ever.
+     *
+     * Which is the shape of what the log shows. Two poll iterations, one
+     * "Bookkeeping...", and then the connections thread stops between
+     * "Leaving poll" and the next "Entering poll" - inside the two functions
+     * that take that mutex - without ever reaching "Leaving connections
+     * thread". Meanwhile the second addRemoteCandidate produced no libjuice
+     * line at all, so libdatachannel's thread was stuck on the same lock,
+     * while PCC's own thread carried on to print "connecting" and time out
+     * twenty seconds later.
+     *
+     * trylock for the second acquisition, deliberately: a plain lock here
+     * would hang the probe and tell us the same thing by freezing the app. */
+    {
+        pthread_mutexattr_t attr;
+        pthread_mutex_t m;
+        int st_attr, st_type, st_init, st_first, st_again;
+
+        st_attr = pthread_mutexattr_init(&attr);
+        st_type = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        st_init = pthread_mutex_init(&m, &attr);
+        st_first = pthread_mutex_lock(&m);
+        st_again = pthread_mutex_trylock(&m);
+
+        std::printf("[PCC] ice: recursive mutex: attr_init=%d settype=%d "
+                    "init=%d lock=%d relock=%d (relock must be 0)\n",
+                    st_attr, st_type, st_init, st_first, st_again);
+
+        if (st_again == 0) {
+            pthread_mutex_unlock(&m);
+        }
+        if (st_first == 0) {
+            pthread_mutex_unlock(&m);
+        }
+        pthread_mutex_destroy(&m);
+        pthread_mutexattr_destroy(&attr);
     }
 
     /* Does poll() honour a timeout here?
