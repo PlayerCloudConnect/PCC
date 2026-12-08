@@ -222,15 +222,21 @@ DRAIN_FIX = (
 
 
 # ---------------------------------------------------------------------------
-# Fourth patch: make agent_bookkeeping say what it sees.
+# Fourth patch: make agent_bookkeeping say what it sees. NOT APPLIED.
 #
-# ICE now reaches a successful connectivity check two and a half seconds in:
+# Kept because it answered the question and would answer it again, and because
+# what it found is worth leaving written down. It is not called from main():
+# it logs once per bookkeeping pass, and bookkeeping now runs on every batch of
+# arriving datagrams, which during a stream is hundreds of lines a second.
+#
+# What it was for: ICE reached a successful connectivity check two and a half
+# seconds in:
 #
 #     Candidate pair check succeeded
 #
-# and then the agent never advances. It stays in "connecting", libjuice never
-# logs "Changing state to connected", libdatachannel's IceState stays
-# "checking", and after the give-up timer the peer connection closes. Microsoft
+# and then the agent never advanced. It stayed in "connecting", libjuice never
+# logged "Changing state to connected", libdatachannel's IceState stayed
+# "checking", and after the give-up timer the peer connection closed. Microsoft
 # keeps sending Binding requests throughout and PCC answers every one, so the
 # path works both ways; what never happens is nomination.
 #
@@ -340,7 +346,6 @@ def main():
         print("libjuice: PS5 bind patch already applied")
         patch_ice(root)
         patch_conn_poll(root)
-        patch_bookkeeping(root)
         return
     if text.count(ANCHOR) != 1:
         sys.exit("ERROR: udp_create_socket does not look as expected in %s; "
@@ -352,7 +357,6 @@ def main():
 
     patch_ice(root)
     patch_conn_poll(root)
-    patch_bookkeeping(root)
 
 
 if __name__ == "__main__":

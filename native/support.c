@@ -500,11 +500,27 @@ __wrap_juice_set_log_handler(pcc_juice_log_cb cb)
  * curl trace made, where 150 lines a request cost nine seconds and had me
  * blaming Microsoft's servers. I removed the filter that was preventing it.
  */
+/* Debug was for getting ICE working, and it did. It is too expensive to keep.
+ *
+ * At Debug libjuice logs a line per datagram - "Received STUN datagram",
+ * "Sending STUN Binding response" - and now that the connection comes up,
+ * datagrams are media. One connected session produced 41,802 lines in
+ * thirty-four seconds. Even buffered that is bytes the decoder is not getting
+ * and syscalls it is waiting behind.
+ *
+ * So Warn by default, which still reports anything going wrong -
+ * "Lost connectivity", "Send failed", "Agent update failed" - and Debug
+ * remains one build flag away for the next time the handshake needs watching.
+ */
 void
 __wrap_juice_set_log_level(int level)
 {
     (void)level;
+#ifdef PCC_JUICE_DEBUG
     __real_juice_set_log_level(1); /* JUICE_LOG_LEVEL_DEBUG */
+#else
+    __real_juice_set_log_level(3); /* JUICE_LOG_LEVEL_WARN */
+#endif
 }
 
 /* --- ioctl, for FIONBIO on a socket --------------------------------------
