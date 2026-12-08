@@ -745,8 +745,21 @@ struct Stream {
     int channels = 2;
 };
 
+/* Counted, because the video now decodes and nothing reaches the screen.
+ *
+ * ffmpeg says the frames exist: "AVCodec internal buffer is full, dropping a
+ * decoded frame to push new packet", repeatedly, which is chiaki's decoder
+ * throwing away a decoded frame to make room for the next packet - so frames
+ * are being produced and nobody is collecting them. The collecting happens in
+ * one place, guarded by one flag, and three things can go wrong there: this
+ * callback never fires, the pull returns nothing, or the blit fails. They look
+ * identical from outside and they are different bugs.
+ */
+static std::atomic<unsigned> g_frame_cb { 0 };
+
 extern "C" void pcc_xcloud_frame_available(ChiakiFfmpegDecoder *, void *user)
 {
+    g_frame_cb++;
     static_cast<Stream *>(user)->frame_ready = true;
 }
 
@@ -1433,6 +1446,8 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
 
         Uint32 t0 = SDL_GetTicks();
         Uint32 last_keepalive = t0, last_input = 0, combo_since = 0;
+        Uint32 last_vidlog = t0;
+        unsigned vid_pulls = 0, vid_got = 0, vid_blitfail = 0;
         uint32_t seq = 0;
         int quit = 0;
 
@@ -1477,16 +1492,41 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
             }
 
             if (str.frame_ready.exchange(false)) {
+                vid_pulls++;
                 int32_t lost = 0;
                 ChiakiFfmpegFrame ff =
                     chiaki_ffmpeg_decoder_pull_frame(&str.dec, &lost);
                 if (ff.frame) {
-                    if (pcc_video_blit(&vid, ff.frame, ui->win) == 0) {
+                    vid_got++;
+                    int blit = pcc_video_blit(&vid, ff.frame, ui->win);
+                    if (blit == 0) {
                         presented++;
                         pcc_video_flip(ui->win);
+                    } else {
+                        if (vid_blitfail == 0) {
+                            std::printf("[PCC t=%lld] xcloud: first blit "
+                                        "refused the frame, rc=%d (%dx%d "
+                                        "fmt=%d)\n",
+                                        xc_mono_ms(), blit,
+                                        ff.frame->width, ff.frame->height,
+                                        ff.frame->format);
+                            std::fflush(stdout);
+                        }
+                        vid_blitfail++;
                     }
                     av_frame_free(&ff.frame);
                 }
+            }
+
+            /* Once a second, the four numbers that separate those three
+             * failures from each other. Rare enough to be free. */
+            if (now - last_vidlog >= 1000) {
+                last_vidlog = now;
+                std::printf("[PCC t=%lld] xcloud: video cb=%u pulls=%u "
+                            "frames=%u blitfail=%u presented=%d\n",
+                            xc_mono_ms(), g_frame_cb.load(), vid_pulls,
+                            vid_got, vid_blitfail, presented);
+                std::fflush(stdout);
             }
 
             /* Nothing at all after twenty seconds is a failure, not patience. */
