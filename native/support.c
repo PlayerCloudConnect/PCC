@@ -401,9 +401,16 @@ void __wrap_juice_set_log_level(int level);
 static int
 pcc_juice_interesting(const char *message)
 {
+    /* "STUN" was missing from the first version of this list, and neither
+     * "turn" nor "TURN" matches it - so the one thing worth watching, whether
+     * the connectivity checks go out and anything comes back, was the one
+     * thing filtered away. The pair was registered and unfrozen and then the
+     * log went quiet, which read as libjuice doing nothing and was in fact my
+     * filter doing it. */
     static const char *const keep[] = {
         "pair", "Pair", "state", "State", "nomin", "ailed", "imeout",
-        "candidate", "Candidate", "elect", "efresh", "Agent", "turn", "TURN"
+        "candidate", "Candidate", "elect", "efresh", "Agent", "turn", "TURN",
+        "STUN", "heck", "esponse", "equest"
     };
     size_t i;
 

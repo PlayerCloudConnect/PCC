@@ -1206,6 +1206,17 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
         std::string bundle = remote_mids.empty() ? "0" : remote_mids.front();
         int added = 0, refused = 0;
         for (const auto &c : theirs) {
+            /* The remote candidates are printed in full, unlike the local
+             * ones: these are the service's own endpoints, so they say
+             * nothing about this console or the person using it. Worth having
+             * because PCC reported adding two and libjuice logged taking only
+             * one, and without the text there is no telling what the second
+             * one was - a family the socket cannot reach, a transport libjuice
+             * does not do, or simply the same candidate twice. */
+            std::printf("[PCC] xcloud: remote candidate mid=%s mline=%d: "
+                        "%.200s\n",
+                        c.mid.empty() ? bundle.c_str() : c.mid.c_str(),
+                        c.mline, c.candidate.c_str());
             try {
                 pc->addRemoteCandidate(
                     rtc::Candidate(c.candidate, c.mid.empty() ? bundle : c.mid));
