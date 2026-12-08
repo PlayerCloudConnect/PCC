@@ -443,6 +443,50 @@ __wrap_juice_set_log_level(int level)
 int __real_ioctl(int fd, unsigned long req, void *arg);
 int __wrap_ioctl(int fd, unsigned long req, ...);
 
+/* The settable half of the file-status flags. F_SETFL replaces all of them at
+ * once, so claiming success for a refused call is only honest if every one of
+ * these already holds the value asked for. The rest of what F_GETFL returns -
+ * the access mode, O_RDWR and friends - is not settable and is ignored. */
+#ifdef O_ASYNC
+#define PCC_SETFL_BITS (O_NONBLOCK | O_APPEND | O_ASYNC)
+#else
+#define PCC_SETFL_BITS (O_NONBLOCK | O_APPEND)
+#endif
+
+/* Does fd already hold the file-status flags the caller is asking to set?
+ *
+ * Measured on the console, on a UDP socket a title had just created and bound:
+ *
+ *     FIONBIO via ioctl -> -1, errno=13
+ *     F_GETFL           ->  6, errno=0
+ *     F_SETFL O_NONBLOCK-> -1, errno=13
+ *
+ * 6 is O_RDWR | O_NONBLOCK - on FreeBSD O_NONBLOCK is 0x0004. The socket was
+ * already non-blocking. A title gets them that way, and it is barred from
+ * changing the flag by either route, so libjuice was being refused permission
+ * to ask for something it already had - and then throwing the whole stream
+ * away over it.
+ *
+ * Reading the flags is allowed; only writing them is not. So the question
+ * "did this call need to do anything?" can always be answered, and when the
+ * answer is no, success is the truthful reply. When the state genuinely
+ * differs the refusal stands and is reported, because a caller that asked for
+ * non-blocking and silently got blocking would hang. __real_fcntl directly,
+ * not the wrapper, to keep this out of its own recursion.
+ */
+int __real_fcntl(int fd, int cmd, ...);
+
+static int
+pcc_setfl_satisfied(int fd, int want)
+{
+    int have = __real_fcntl(fd, F_GETFL, (void *)0);
+
+    if (have < 0) {
+        return 0;
+    }
+    return (have & PCC_SETFL_BITS) == (want & PCC_SETFL_BITS);
+}
+
 int
 __wrap_ioctl(int fd, unsigned long req, ...)
 {
@@ -471,14 +515,21 @@ __wrap_ioctl(int fd, unsigned long req, ...)
      * wrap missing, and there was no way to tell from the log. Rare enough to
      * be free: only a FIONBIO the kernel has already refused gets here. */
     want = *(int *)arg;
-    printf("[PCC:ioctl] FIONBIO fd=%d want=%d refused errno=%d, trying "
-           "fcntl\n", fd, want, saved);
 
-    /* fcntl here is this file's own wrapper, which forwards F_GETFL and
-     * F_SETFL to the real call untouched. */
-    flags = fcntl(fd, F_GETFL, 0);
+    /* Already in the state asked for - which on this console is the usual
+     * case, because a title's sockets arrive non-blocking. Nothing to do, so
+     * the call has nothing to fail at. */
+    flags = __real_fcntl(fd, F_GETFL, (void *)0);
+    if (flags >= 0
+        && ((flags & O_NONBLOCK) ? 1 : 0) == (want ? 1 : 0)) {
+        return 0;
+    }
+
+    /* It genuinely differs. fcntl is the other route to the same request;
+     * this console refuses that one too, but say so rather than assume it. */
     if (flags < 0) {
-        printf("[PCC:ioctl]   F_GETFL failed, errno=%d\n", errno);
+        printf("[PCC:ioctl] FIONBIO fd=%d want=%d: ioctl errno=%d and F_GETFL "
+               "errno=%d\n", fd, want, saved, errno);
         errno = saved;
         return rc;
     }
@@ -488,11 +539,12 @@ __wrap_ioctl(int fd, unsigned long req, ...)
         flags &= ~O_NONBLOCK;
     }
     if (fcntl(fd, F_SETFL, flags) < 0) {
-        printf("[PCC:ioctl]   F_SETFL failed, errno=%d\n", errno);
+        printf("[PCC:ioctl] FIONBIO fd=%d want=%d: ioctl errno=%d, F_SETFL "
+               "errno=%d, and the socket is not already in that state\n",
+               fd, want, saved, errno);
         errno = saved;
         return rc;
     }
-    printf("[PCC:ioctl]   fcntl did it\n");
     return 0;
 }
 
@@ -620,7 +672,6 @@ fail:
  * would hide real errors like a failed F_SETFL on a socket PCC needs
  * non-blocking.
  */
-int __real_fcntl(int fd, int cmd, ...);
 int __wrap_fcntl(int fd, int cmd, ...);
 
 int
@@ -645,6 +696,18 @@ __wrap_fcntl(int fd, int cmd, ...)
     if (cmd == F_SETFD && ((long)arg & ~(long)FD_CLOEXEC) == 0) {
         /* Nothing was asked for beyond close-on-exec, and that cannot matter
          * in a process that never execs. */
+        return 0;
+    }
+
+    if (cmd == F_SETFL && pcc_setfl_satisfied(fd, (int)(long)arg)) {
+        /* A title cannot set the file-status flags - EACCES, measured on a
+         * UDP socket it had just created and bound - but it arrives with
+         * O_NONBLOCK already set, so the call had nothing to do. Here for
+         * every library that takes this route rather than ioctl(FIONBIO):
+         * curl, SDL and chiaki all set non-blocking sockets. Only when the
+         * flags already match; otherwise the refusal is reported, because a
+         * caller that asked for non-blocking and silently got blocking would
+         * hang. */
         return 0;
     }
     return rc;
