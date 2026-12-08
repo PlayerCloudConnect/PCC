@@ -92,6 +92,21 @@ void pcc_xcloud_set_progress(PccXcloudProgress cb, void *user)
     g_progress_user = user;
 }
 
+/* The same raw monotonic milliseconds the juice log handler prints, so the two
+ * can be read as one sequence. It is the difference that matters: whether the
+ * peer going to "closed" is PCC's own twenty-second give-up or something
+ * immediate cannot be told from an unstamped log, and that distinction is the
+ * whole question right now. */
+static long long xc_mono_ms(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (long long)ts.tv_sec * 1000 + (long long)(ts.tv_nsec / 1000000);
+}
+
 static void say(const char *fmt, ...)
 {
     char line[200];
@@ -99,7 +114,7 @@ static void say(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
-    std::printf("[PCC] xcloud: %s\n", line);
+    std::printf("[PCC t=%lld] xcloud: %s\n", xc_mono_ms(), line);
     if (g_progress) {
         g_progress(g_progress_user, line);
     }
@@ -996,7 +1011,8 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
             case rtc::PeerConnection::State::Failed:       name = "failed"; break;
             case rtc::PeerConnection::State::Closed:       name = "closed"; break;
             }
-            std::printf("[PCC] xcloud: peer state -> %s\n", name);
+            std::printf("[PCC t=%lld] xcloud: peer state -> %s\n",
+                        xc_mono_ms(), name);
 
             if (st == rtc::PeerConnection::State::Connected) {
                 connected = true;

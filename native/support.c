@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <stdio.h>    /* printf, for libjuice's log handler below */
 #include <string.h>   /* strstr, for the juice log filter */
+#include <time.h>     /* clock_gettime, for the shared log clock */
 #include <stddef.h>   /* size_t, for the wrappers below */
 #include <sys/ioctl.h>  /* FIONBIO; see the ioctl wrapper */
 #include <sys/socket.h>
@@ -398,6 +399,20 @@ void __wrap_juice_set_log_level(int level);
  * then filtered down to the lines about pairs, states and failures. Every
  * other level passes through whole.
  */
+/* One clock for the juice lines and PCC's own, so they can be read together.
+ * Raw monotonic milliseconds rather than an elapsed count, because the two
+ * files have no shared zero and only the differences matter. */
+static long long
+pcc_mono_ms(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (long long)ts.tv_sec * 1000 + (long long)(ts.tv_nsec / 1000000);
+}
+
 static int
 pcc_juice_interesting(const char *message)
 {
@@ -433,13 +448,23 @@ pcc_juice_log(int level, const char *message)
                                          "warn",  "error", "fatal", "none" };
     const char *name = "?";
 
-    if (level == 0 && !pcc_juice_interesting(message)) {
-        return;
-    }
+    /* Unfiltered now, and the reason is worth stating: the filter was there
+     * against a flood that does not exist. The whole connecting phase
+     * produced no Verbose output at all - no check, no request, no send - so
+     * there is nothing to be swamped by, and a filter that cannot reduce the
+     * volume can only hide the answer. It has already hidden one: "STUN" was
+     * missing from the keep-list. pcc_juice_interesting stays for the moment
+     * it is needed again.
+     *
+     * Timestamped, so these interleave with PCC's own lines on one clock.
+     * Raw monotonic milliseconds: only the differences matter. */
+    (void)pcc_juice_interesting;
+
     if (level >= 0 && level < (int)(sizeof names / sizeof names[0])) {
         name = names[level];
     }
-    printf("[juice:%s] %s\n", name, message ? message : "(null)");
+    printf("[juice:%s t=%lld] %s\n", name, pcc_mono_ms(),
+           message ? message : "(null)");
 }
 
 void
