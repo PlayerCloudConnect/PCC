@@ -112,3 +112,16 @@ ioctl
 # MSG_DONTWAIT IS honoured per call, so a read of a descriptor that claims to
 # be non-blocking is served by recv with that flag. See native/support.c.
 read
+
+# The receive calls, for the same reason as read. Wrapping read was not
+# enough: libjuice's socket loop uses recvfrom, reads until the receive fails,
+# and only then calls agent_conn_update - where bookkeeping, pair selection
+# and nomination happen. recvfrom does not return EAGAIN on an empty socket
+# here, so that loop never ends: twenty-two datagrams arrived after a
+# successful candidate pair check and bookkeeping never ran once. ICE answered
+# every request it was sent and never nominated a pair. MSG_DONTWAIT is added
+# to the flags when the descriptor claims to be non-blocking. See
+# native/support.c.
+recv
+recvfrom
+recvmsg

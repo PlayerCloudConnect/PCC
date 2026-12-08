@@ -700,6 +700,71 @@ __wrap_read(int fd, void *buf, size_t n)
     return __real_read(fd, buf, n);
 }
 
+/* --- the receive calls, for the same reason as read -----------------------
+ *
+ * Wrapping read was not enough, because libjuice's socket loop does not use
+ * it. conn_poll_process_udp reads datagrams until the receive fails, logs "No
+ * more datagrams to receive", and only then calls agent_conn_update - which
+ * is where bookkeeping, pair selection and nomination happen.
+ *
+ * Measured, with twenty-two datagrams arriving after a successful check and
+ * bookkeeping never running once:
+ *
+ *     Candidate pair check succeeded
+ *     Received STUN datagram from 13.104.101.148:1097   x22
+ *     Sending STUN Binding response                     x22
+ *     (no "Bookkeeping saw" line, ever again)
+ *
+ * The loop never ends. recvfrom does not return EAGAIN on an empty socket
+ * here, because O_NONBLOCK is reported and not honoured, so the thread sits
+ * in recvfrom waiting for the next packet, processes it, and waits again. ICE
+ * answers every request it is sent and never gets as far as nominating a
+ * pair, which is exactly what the screen says: connected to nothing.
+ *
+ * The remedy is the one that works on this console: MSG_DONTWAIT, honoured
+ * per call where the descriptor flag is not. Added to the flags only when the
+ * descriptor claims to be non-blocking, so a caller that asked for a blocking
+ * receive still gets one.
+ */
+ssize_t __real_recv(int fd, void *buf, size_t n, int flags);
+ssize_t __wrap_recv(int fd, void *buf, size_t n, int flags);
+ssize_t __real_recvfrom(int fd, void *buf, size_t n, int flags,
+                        struct sockaddr *from, socklen_t *fromlen);
+ssize_t __wrap_recvfrom(int fd, void *buf, size_t n, int flags,
+                        struct sockaddr *from, socklen_t *fromlen);
+ssize_t __real_recvmsg(int fd, struct msghdr *msg, int flags);
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags);
+
+static int
+pcc_dontwait(int fd, int flags)
+{
+    int fl = __real_fcntl(fd, F_GETFL, (void *)0);
+
+    if (fl >= 0 && (fl & O_NONBLOCK)) {
+        return flags | MSG_DONTWAIT;
+    }
+    return flags;
+}
+
+ssize_t
+__wrap_recv(int fd, void *buf, size_t n, int flags)
+{
+    return __real_recv(fd, buf, n, pcc_dontwait(fd, flags));
+}
+
+ssize_t
+__wrap_recvfrom(int fd, void *buf, size_t n, int flags,
+                struct sockaddr *from, socklen_t *fromlen)
+{
+    return __real_recvfrom(fd, buf, n, pcc_dontwait(fd, flags), from, fromlen);
+}
+
+ssize_t
+__wrap_recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    return __real_recvmsg(fd, msg, pcc_dontwait(fd, flags));
+}
+
 int __wrap_pipe(int *fds);
 int __wrap_pipe2(int *fds, int flags);
 
