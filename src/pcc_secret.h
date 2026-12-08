@@ -49,6 +49,28 @@
  * publishes. */
 #define PCC_SECRET_DIR "/data/pcc"
 
+/* --- where PCC's mutable state lives ------------------------------------
+ *
+ * As a native app PCC_DIR - /data/homebrew/<titleid> - is mounted read-only,
+ * so everything PCC kept beside its own binary silently fails to save. It
+ * showed up as "Paired, but hosts.dat could not be written": the pairing
+ * itself had worked, and would have been lost the moment the app closed.
+ *
+ * PCC_SECRET_DIR is writable and already created for the credential store, so
+ * the rest of the mutable state goes there too. Two helpers rather than one
+ * compile-time path, because reads must still find the files an older install
+ * left in PCC_DIR - otherwise upgrading forgets every pairing and setting.
+ */
+
+/* Where to WRITE `name`: under PCC_SECRET_DIR, with the directory created.
+ * Returns 1 on success, 0 if the directory cannot be made. */
+int pcc_state_write_path(const char *name, char *out, size_t outsz);
+
+/* Where to READ `name` from: the writable copy when it exists, otherwise
+ * whatever an older install left in PCC_DIR. Always fills `out`, so a caller
+ * can fopen it and read a failure as "nothing saved yet". */
+void pcc_state_read_path(const char *name, char *out, size_t outsz);
+
 /* Store `len` bytes under `name`. Returns 0 on success. */
 int pcc_secret_write(const char *name, const void *data, size_t len);
 

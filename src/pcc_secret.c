@@ -54,6 +54,38 @@ static int ensure_dir(void)
     return -1;
 }
 
+int pcc_state_write_path(const char *name, char *out, size_t outsz)
+{
+    int ok = (ensure_dir() == 0);
+
+    snprintf(out, outsz, PCC_SECRET_DIR "/%s", name);
+    return ok;
+}
+
+void pcc_state_read_path(const char *name, char *out, size_t outsz)
+{
+    char live[512];
+    FILE *f;
+
+    snprintf(live, sizeof live, PCC_SECRET_DIR "/%s", name);
+
+    /* fopen rather than access(): access() comes from libkernel, and a title
+     * gets a different implementation from the payload - it reported a
+     * readable 167 KB file as missing, which cost nine launches and is written
+     * up in docs/native-app.md. Opening answers the question actually being
+     * asked. */
+    f = fopen(live, "rb");
+    if (f != NULL) {
+        fclose(f);
+        snprintf(out, outsz, "%s", live);
+        return;
+    }
+    /* Nothing saved yet, so fall back to whatever an older install left
+     * beside the binary. Read-only there, but readable - and the next save
+     * goes to the writable path above, which migrates it. */
+    snprintf(out, outsz, PCC_DIR "/%s", name);
+}
+
 /* The key for a given salt, derived rather than stored.
  *
  * SHA-256 over the console id, the salt and a label. Not a password hash, and

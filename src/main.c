@@ -1400,7 +1400,19 @@ int main(void)
                                          "Paired, but the host list is full (max %d)",
                                          PCC_HOSTS_MAX);
                             } else if (pcc_hosts_save(&store) != 0) {
-                                snprintf(st, sizeof st, "Paired, but hosts.dat could not be written");
+                                /* Not a file problem, whatever the old wording
+                                 * said. hosts.dat is only a legacy path; the
+                                 * store is pcc_secret, and as a native app it
+                                 * refuses because sceKernelGetOpenPsId leaves
+                                 * a title with no console id to key on.
+                                 * Naming the real cause matters, because the
+                                 * pairing itself worked and will work again -
+                                 * it simply cannot be remembered. */
+                                snprintf(st, sizeof st,
+                                         "Paired - but not saved: this console "
+                                         "will not identify itself to a native "
+                                         "app, so there is no key to encrypt "
+                                         "it with");
                             }
                             host_view_build_rows(&hv, &store, fItem);
                             /* A new console can change what is on offer. */
@@ -1452,7 +1464,8 @@ int main(void)
                         pcc_hosts_remove(&store, pv.sel);
                         if (pcc_hosts_save(&store) != 0) {
                             snprintf(st, sizeof st,
-                                     "Unpaired '%s', but hosts.dat could not be written", name);
+                                     "Unpaired '%s' - but the change cannot be "
+                                     "saved without a console id", name);
                         } else {
                             snprintf(st, sizeof st, "Unpaired '%s'   %d saved now", name,
                                      store.count);
