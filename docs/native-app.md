@@ -481,3 +481,108 @@ Shared rather than per-thread because two threads reach it, the sign-in thread
 and the store's art worker, and one handle means a connection either opens is
 there for the other. `pcc_img.c` had the same per-call init/cleanup for box
 art - tens of images from one CDN host - and got the same treatment.
+
+## Xbox Cloud streams as a native app, and O_NONBLOCK is why it did not
+
+Measured on the console, steady for fifteen seconds:
+
+```
+video cb=640 pulls=631 frames=630 blitfail=0 presented=630
+video cb=700 pulls=691 frames=690 blitfail=0 presented=690
+video cb=760 pulls=751 frames=750 blitfail=0 presented=750
+video cb=820 pulls=811 frames=810 blitfail=0 presented=810
+```
+
+Sixty frames a second, every one presented. The connection comes up in 2.9
+seconds: ICE gathers, a pair is checked and nominated, DTLS handshakes, SCTP
+rises, `peer state -> connected`.
+
+Nearly everything in the way was one platform fact, and it took most of a day
+to state it correctly:
+
+**A title reports O_NONBLOCK as set, refuses every attempt to change it, and
+does not honour it.**
+
+Measured, in the order each line was learned, each one costing a launch:
+
+```
+F_SETFL O_NONBLOCK on a UDP socket                 -1, errno 13 (EACCES)
+ioctl FIONBIO on the same socket                   -1, errno 13
+F_GETFL on the same socket                          6 = O_RDWR | O_NONBLOCK
+socketpair(..., SOCK_STREAM | SOCK_NONBLOCK, ...)   accepted
+F_GETFL on both of its ends                         6 and 6 - the flag IS set
+read() of that empty socket                         blocked for ever
+recv(..., MSG_DONTWAIT) on the same socket         -1, errno 35 (EAGAIN)
+```
+
+The last line is the way out. MSG_DONTWAIT is honoured per call. The flag on
+the descriptor is decoration.
+
+Every library that uses the flag to avoid blocking fails here, each in its own
+way, and each failure looked like something else entirely:
+
+- **libjuice's interrupt drain**, `while (read(fd, &dummy, 1) > 0)`, never
+  ended, so its connections thread stopped after two poll iterations and no
+  connectivity check was ever sent. Presented as "Failed to gather local ICE
+  candidates", then as "no path between this console and the service".
+- **libjuice's datagram loop**, which reads until the receive fails and only
+  then runs bookkeeping, never ended either. Twenty-two datagrams arrived
+  after a successful candidate pair check and bookkeeping never ran once, so
+  no pair was ever selected or nominated. Presented as ICE stuck in
+  `checking`. Wrapping `read` missed this: the socket path uses `recvfrom`.
+- **OpenSSL's SSL_shutdown**, waiting for the peer's close_notify with a read
+  it expects to return EAGAIN, blocked until TCP gave up. That is the
+  two-minute `curl_easy_cleanup` that made the Xbox sign-in take three
+  minutes, and the mid-stream freeze when curl retired a dead connection.
+
+The remedies, in order of preference: wrap the primitive (`read`, `recv`,
+`recvfrom`, `recvmsg` add MSG_DONTWAIT when the descriptor claims to be
+non-blocking); keep the connection so nothing has to be closed (one curl
+handle, MAXCONNECTS 16, MAXAGE_CONN a day); and patch the call site only where
+no wrapper can reach it (libjuice's drain loop, in
+scripts/patch-libjuice.py).
+
+### The instrumentation was the bug three times
+
+A write to /data costs most of a second. Unbuffered logging therefore does not
+observe a protocol, it breaks it:
+
+- curl's full trace, 150 lines a request, cost nine seconds a request and had
+  me blaming Microsoft's servers for the sign-in latency.
+- libjuice at Verbose pushed its poll timeouts out to 60000 ms and 36683 ms,
+  and the first connectivity check did not leave for fifty-three seconds.
+- at Debug, five lines handling one STUN packet spanned sixteen seconds:
+  nomination needs several round trips and never got them.
+
+Twice the answer was to log less, and twice that hid the thing being looked
+for - `STUN` was missing from a keep-list, and the one line that said what had
+gone wrong was the one line never written down. The answer is to make a line
+cheap: stdout fully buffered at 64 KiB, flushed twice a second from the stream
+loop and by hand at stage changes, state transitions and caught exceptions.
+stderr stays unbuffered, because a fatal message goes there.
+
+### Calls a payload gets free from SceSysCore and a title must arrange
+
+sceKeyboardInit, sceImeDialogGetStatus, sceRandomGetRandomNumber,
+sceKernelGetOpenPsId, access, pipe2, pipe, fcntl(F_SETFD), fcntl(F_SETFL),
+sleep, ioctl(FIONBIO), read, recv, recvfrom, recvmsg.
+
+Ruled out by measurement rather than argument, and worth not re-litigating:
+poll honours its timeout (rc=0 after 151 ms empty, rc=1 at 0 ms ready);
+recursive mutexes are recursive (settype=0, relock=0); CLOCK_BOOTTIME, which
+libjuice's clock prefers and would silently return 0 on, is not defined in
+this SDK at all, so it uses CLOCK_MONOTONIC; getifaddrs works, returning nine
+entries; and UDP sockets of either family open and bind with errno 0.
+
+### What psbox-cloud-gaming says about all this
+
+psbox-cloud-gaming runs Xbox Cloud natively on a PS5 with **unmodified**
+upstream libdatachannel 0.23.1 and libjuice b509b6c - no fork, no patches - as
+an eboot.bin. Its binary statically links the ps5-payload-dev SDK v0.42
+platform layer, PS5_Vulkan fork.
+
+PCC instead reconstructs that layer one wrapped call at a time, which is why
+this list is fifteen entries long. the owner's own observation points the same way:
+all of this worked on the homebrew-launcher build, where the payload links
+-lkernel_web and runs inside the web process. Adopting that platform layer is
+the strategic answer and would likely retire most of the wrap list at once.
