@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <stdarg.h>   /* fcntl is variadic; see its wrapper */
 #include <fcntl.h>
+#include <stdio.h>    /* printf, for libjuice's log handler below */
 #include <stddef.h>   /* size_t, for the wrappers below */
 #include <sys/socket.h>
 #include <unistd.h>
@@ -357,6 +358,61 @@ __wrap_sceKernelGetOpenPsId(unsigned char *psid)
  * capable than what the caller asked for, and curl only wants wakeup
  * semantics - write a byte at one end, read it at the other.
  */
+/* --- libjuice's own log, without plog -------------------------------------
+ *
+ * libjuice explains its failures perfectly well; the trouble is who it
+ * explains them to. libdatachannel calls juice_set_log_handler at
+ * icetransport.cpp:84 with a callback that routes into plog, and plog's
+ * formatter does time formatting - localtime and friends. Installing an
+ * rtc::InitLogger callback to see those messages raised libjuice's log level
+ * above NONE, which turned that path on, which crashed the title at the exact
+ * point it was meant to be reporting on. No rtc output reached the log first.
+ *
+ * So the setter is interposed instead of the logger being configured.
+ * libdatachannel still calls it, its plog-bound callback is dropped on the
+ * floor, and libjuice gets a handler that does nothing but printf. The level
+ * it asks for is ignored too: libdatachannel derives that from rtc's level,
+ * which is NONE by default, and a silent library is what left PCC reading
+ * tea leaves for an afternoon.
+ *
+ * Debug rather than Verbose - Verbose is every STUN packet, and this log is
+ * unbuffered onto /data.
+ */
+typedef void (*pcc_juice_log_cb)(int level, const char *message);
+
+void __real_juice_set_log_handler(pcc_juice_log_cb cb);
+void __real_juice_set_log_level(int level);
+void __wrap_juice_set_log_handler(pcc_juice_log_cb cb);
+void __wrap_juice_set_log_level(int level);
+
+static void
+pcc_juice_log(int level, const char *message)
+{
+    /* juice.h, in order from 0: VERBOSE DEBUG INFO WARN ERROR FATAL NONE. */
+    static const char *const names[] = { "trace", "debug", "info",
+                                         "warn",  "error", "fatal", "none" };
+    const char *name = "?";
+
+    if (level >= 0 && level < (int)(sizeof names / sizeof names[0])) {
+        name = names[level];
+    }
+    printf("[juice:%s] %s\n", name, message ? message : "(null)");
+}
+
+void
+__wrap_juice_set_log_handler(pcc_juice_log_cb cb)
+{
+    (void)cb;
+    __real_juice_set_log_handler(pcc_juice_log);
+}
+
+void
+__wrap_juice_set_log_level(int level)
+{
+    (void)level;
+    __real_juice_set_log_level(1); /* JUICE_LOG_LEVEL_DEBUG */
+}
+
 int __wrap_pipe(int *fds);
 int __wrap_pipe2(int *fds, int flags);
 

@@ -81,3 +81,13 @@ realpath
 # entries and UDP sockets of both families binding with errno 0. Same
 # socketpair stand-in as pipe2. See native/support.c.
 pipe
+
+# libjuice's log setters. libdatachannel installs a handler that routes into
+# plog (icetransport.cpp:84), whose formatter does time formatting - and
+# turning that path on by raising rtc's log level crashed the title at the
+# exact point it was meant to report on. Interposing the setter instead drops
+# libdatachannel's callback and gives libjuice a printf one, at Debug
+# regardless of what rtc asks for, which is NONE by default. See
+# native/support.c.
+juice_set_log_handler
+juice_set_log_level

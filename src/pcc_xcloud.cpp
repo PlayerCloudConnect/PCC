@@ -776,6 +776,22 @@ static void probe_ice_prereqs(void)
         freeifaddrs(list);
     }
 
+    /* The pipe libjuice's poll registry interrupts itself with, and the only
+     * thing in conn_create that had not been checked from the console. The
+     * native build interposes pipe over socketpair (native/support.c); this
+     * says whether that interposition is actually reaching libjuice's call
+     * site, which no amount of reading the link line can. */
+    int pfd[2] = { -1, -1 };
+    errno = 0;
+    if (pipe(pfd) != 0) {
+        std::printf("[PCC] ice: pipe() failed, errno=%d - libjuice's poll "
+                    "registry cannot start without it\n", errno);
+    } else {
+        std::printf("[PCC] ice: pipe() ok -> fds %d,%d\n", pfd[0], pfd[1]);
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+
     /* The socket libjuice binds, built the way patch-libjuice.py builds it:
      * IPv6 first and dual-stack, IPv4 as the fallback. */
     int s6 = socket(AF_INET6, SOCK_DGRAM, 0);
@@ -1211,6 +1227,11 @@ int pcc_xcloud_stream(ChiakiLog *log, const XcAuth *auth,
                      "console and the service");
         }
     } catch (const std::exception &ex) {
+        /* To the log as well as the screen. This went to the screen alone,
+         * which meant the one line that said what had actually gone wrong was
+         * the one line never written down - and I spent four launches
+         * inferring it from where the session DELETE appeared. */
+        std::printf("[PCC] xcloud: EXCEPTION: %s\n", ex.what());
         snprintf(status, statussz, "Streaming stopped: %.120s", ex.what());
         if (str.dec_ready) {
             chiaki_ffmpeg_decoder_fini(&str.dec);
