@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <stdio.h>    /* printf, for libjuice's log handler below */
 #include <stddef.h>   /* size_t, for the wrappers below */
+#include <sys/ioctl.h>  /* FIONBIO; see the ioctl wrapper */
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -411,6 +412,75 @@ __wrap_juice_set_log_level(int level)
 {
     (void)level;
     __real_juice_set_log_level(1); /* JUICE_LOG_LEVEL_DEBUG */
+}
+
+/* --- ioctl, for FIONBIO on a socket --------------------------------------
+ *
+ * This is the one that was actually stopping Xbox Cloud, and libjuice named it
+ * the moment it had somewhere to say it:
+ *
+ *     [juice:error] Setting non-blocking mode on UDP socket failed, errno=13
+ *     [juice:warn]  Dual-stack UDP socket failed; trying IPv4
+ *     [juice:error] Setting non-blocking mode on UDP socket failed, errno=13
+ *     [juice:error] UDP socket opening failed
+ *     [juice:fatal] Connection creation for agent failed
+ *
+ * errno 13 is EACCES. The socket itself is fine - probe_ice_prereqs opens and
+ * binds a wildcard UDP socket of either family with errno 0, and getifaddrs
+ * returns nine entries. What a title is not allowed to do is ioctl on it.
+ * libjuice spells the call ioctlsocket, which outside Windows is a macro for
+ * ioctl, so the line is ioctl(sock, FIONBIO, &nbio).
+ *
+ * fcntl(F_SETFL, O_NONBLOCK) is the same request by another route, and that
+ * route demonstrably works here: curl sets it on every socket it opens and
+ * HTTPS has been working all along. So FIONBIO is translated, and only after
+ * the real ioctl has been tried and refused - on a platform where it works,
+ * nothing changes. Every other request is forwarded untouched, including
+ * SIOCGIFCONF, which libjuice uses in udp_get_addrs: if that is refused too
+ * it costs host candidates but does not abort the gather, which only
+ * conn_create does. The log will say.
+ */
+int __real_ioctl(int fd, unsigned long req, void *arg);
+int __wrap_ioctl(int fd, unsigned long req, ...);
+
+int
+__wrap_ioctl(int fd, unsigned long req, ...)
+{
+    va_list ap;
+    void *arg;
+    int rc;
+    int saved;
+    int flags;
+    int want;
+
+    va_start(ap, req);
+    arg = va_arg(ap, void *);
+    va_end(ap);
+
+    rc = __real_ioctl(fd, req, arg);
+    if (rc == 0 || req != (unsigned long)FIONBIO || arg == NULL) {
+        return rc;
+    }
+    saved = errno;
+
+    /* fcntl here is this file's own wrapper, which forwards F_GETFL and
+     * F_SETFL to the real call untouched. */
+    want = *(int *)arg;
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        errno = saved;
+        return rc;
+    }
+    if (want) {
+        flags |= O_NONBLOCK;
+    } else {
+        flags &= ~O_NONBLOCK;
+    }
+    if (fcntl(fd, F_SETFL, flags) < 0) {
+        errno = saved;
+        return rc;
+    }
+    return 0;
 }
 
 int __wrap_pipe(int *fds);

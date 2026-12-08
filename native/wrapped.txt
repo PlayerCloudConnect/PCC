@@ -91,3 +91,13 @@ pipe
 # native/support.c.
 juice_set_log_handler
 juice_set_log_level
+
+# ioctl, for FIONBIO on a socket, which a title answers with EACCES. This is
+# what stopped Xbox Cloud: libjuice's udp_create_socket switches its UDP
+# socket to non-blocking with ioctl(sock, FIONBIO, &nbio) - spelled
+# ioctlsocket, a macro for ioctl outside Windows - and a refusal there fails
+# the socket, fails conn_create, and aborts candidate gathering. Translated to
+# fcntl(F_SETFL, O_NONBLOCK), the same request by a route that works here,
+# and only after the real ioctl has been tried. Every other request, including
+# SIOCGIFCONF, is forwarded untouched. See native/support.c.
+ioctl
