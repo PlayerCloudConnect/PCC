@@ -38,6 +38,34 @@ static PccSteam *g_log_target;
 
 static void steam_log(IHS_LogLevel level, const char *tag, const char *message)
 {
+    /* Info and above to the log; Verbose and Debug only when asked for.
+     *
+     * Verbose was left on from the hunt for k_EStreamControlRemoteHID, which
+     * logs at that level and nowhere else, and the cost measured on a single
+     * Steam session is 268,051 lines and 28 MB:
+     *
+     *     79,842  Retransmission: Timer ended for Packet(...)
+     *     79,842  Retransmission: Queued Packet(...)
+     *     54,599  Retransmission: Send Packet(...)
+     *     27,923  Control: Send control message: k_EStreamControlRemoteHID
+     *     25,239  Retransmission: Cancelling Packet(...)
+     *
+     * A write to /data costs most of a second here, so 28 MB is around four
+     * hundred buffer writes - minutes of a ten-minute session spent in
+     * write(), and the frame rate settled at 31 FPS. Same lesson as curl's
+     * trace and libjuice's Verbose, for the third and fourth time: the
+     * instrumentation competes with the thing it is instrumenting.
+     *
+     * What is kept is what explains a failure - Fatal, Error, Warn, Info -
+     * and PCC's own [PCC:steam] lines already record the session's start,
+     * stop and presented/submitted totals, which is better telemetry than a
+     * per-packet narration. PCC_STEAM_VERBOSE brings the rest back.
+     */
+#ifndef PCC_STEAM_VERBOSE
+    if (level > IHS_LogLevelInfo) {
+        return;
+    }
+#endif
     printf("[ihs:%s] %s: %s\n", IHS_LogLevelName(level), tag ? tag : "-",
            message ? message : "");
 
