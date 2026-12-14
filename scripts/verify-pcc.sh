@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -uo pipefail
-# Override for another console: PS5_HOST=192.168.1.50 ./the-script.sh
-H=http://${PS5_HOST:-192.168.1.50}:8080
+# Needs the console's address: PS5_HOST=192.168.1.50 ./the-script.sh
+if [ -z "${PS5_HOST:-}" ]; then
+    echo "set PS5_HOST to the console address, e.g. PS5_HOST=192.168.1.50" >&2
+    exit 2
+fi
+H=http://${PS5_HOST}:8080
 echo "=== /data/homebrew/PCC contents ==="
 curl -s -m 8 "$H/fs/data/homebrew/PCC/" | grep -oiE 'PCC/[^"<]+'
 echo

@@ -532,7 +532,7 @@ int pcc_psn_account_id_from_npsso(const char *npsso, char *out, size_t outsz,
         return 0;
     }
 
-    /* The id names the owner's PSN account and PCC is used on a stream, so only its
+    /* The id names the user's PSN account and PCC is used on a stream, so only its
      * length is logged. */
     printf("[PCC:psn] Account ID derived (%d chars)\n", (int)strlen(out));
     return 1;

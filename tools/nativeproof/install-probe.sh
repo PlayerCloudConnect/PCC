@@ -24,7 +24,10 @@
 # working tile is the twenty-key one, and it launches.
 set -euo pipefail
 
-PS5_HOST="${PS5_HOST:-192.168.1.50}"
+if [ -z "${PS5_HOST:-}" ]; then
+    echo "set PS5_HOST to the console address, e.g. PS5_HOST=192.168.1.50" >&2
+    exit 2
+fi
 TITLEID="${TITLEID:-PPSA99778}"
 WEB="http://${PS5_HOST}:8080/fs"
 

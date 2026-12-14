@@ -1,6 +1,6 @@
 /* vdecprobe - can PCC reach the PS5 hardware video decoder (libSceVideodec2)?
  *
- * Findings from the runs on the owner's console, in order:
+ * Findings from the runs on the development console, in order:
  *
  *   run 1  All five Vdec modules dlopen and all 11 sceVideodec2* entry points
  *          resolve; so do the direct-memory allocators. The process then died

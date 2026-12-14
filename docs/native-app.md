@@ -582,7 +582,7 @@ an eboot.bin. Its binary statically links the ps5-payload-dev SDK v0.42
 platform layer, PS5_Vulkan fork.
 
 PCC instead reconstructs that layer one wrapped call at a time, which is why
-this list is fifteen entries long. the owner's own observation points the same way:
+this list is fifteen entries long. the same conclusion is reached from the other direction:
 all of this worked on the homebrew-launcher build, where the payload links
 -lkernel_web and runs inside the web process. Adopting that platform layer is
 the strategic answer and would likely retire most of the wrap list at once.

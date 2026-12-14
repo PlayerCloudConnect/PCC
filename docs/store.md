@@ -5,7 +5,7 @@ dozen apps installed, by reading them over websrv's `/fs`. None of it is
 documented anywhere I could find, and the websrv README describes a different
 thing entirely — so this file is the evidence, not a guess.
 
-The lead was the owner's: he looked in the store's own folder and found `receipts/`.
+The lead came from looking in the store's own folder, where `receipts/` sits.
 
 ## What the store records
 

@@ -606,7 +606,7 @@ static void cloud_progress(const char *message, void *user)
  *
  * SDLA_LY and SDLA_RY are the two vertical axes; the ps5 SDL driver reports
  * 0..3 as LX, LY, RX, RY. The left stick moves the rail like the d-pad; the
- * right stick only scrolls it, which is what the owner asked for and also what a
+ * right stick only scrolls it, which is both what was asked for and what a
  * second stick is good for - a thumb resting there should never commit to
  * anything. */
 #define STICK_LY   1

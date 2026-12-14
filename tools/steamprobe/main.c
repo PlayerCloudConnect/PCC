@@ -30,9 +30,15 @@ static const uint8_t PROBE_SECRET[32] = { 0 };
 
 /* The PC running Steam, for the unicast attempt. Broadcast discovery is tried
  * first and needs no address; this is only for the case where Steam ignores
- * broadcasts, which is what was observed here. Change it for another network -
- * or delete it, and the probe simply reports the broadcast result. */
-#define PROBE_UNICAST_HOST "192.168.1.50"
+ * broadcasts, which is what was observed here.
+ *
+ * Set it for your own network with -DPROBE_UNICAST_HOST=\"192.168.1.50\", or
+ * leave it alone and the probe reports the broadcast result only. The default
+ * is deliberately not a real address on anyone's network: a probe that ships
+ * with someone's PC baked in sends packets at a stranger's machine. */
+#ifndef PROBE_UNICAST_HOST
+#define PROBE_UNICAST_HOST ""
+#endif
 
 static int found;
 
@@ -107,7 +113,11 @@ int main(void)
      * discovery port proved that packets from the PC - unicast AND broadcast -
      * do reach this console, so the path is open and the request is being
      * declined. This fork can ask one address directly. */
-    if (!found) {
+    if (!found && PROBE_UNICAST_HOST[0] == '\0') {
+        printf("[steamprobe] broadcast unanswered, and no unicast host is "
+               "set - rebuild with -DPROBE_UNICAST_HOST=\\\"<your PC>\\\" to "
+               "ask one directly\n");
+    } else if (!found) {
         IHS_SocketAddress addr;
         memset(&addr, 0, sizeof addr);
         if (!IHS_IPAddressFromString(&addr.ip, PROBE_UNICAST_HOST)) {

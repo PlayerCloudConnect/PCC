@@ -90,16 +90,54 @@ which is worth having when the digest is the only thing CI checks.
 
 One per PR: the catalogue takes a single record per pull request.
 
-## Before making the repository public
+## Personal details: the standing rule
 
-Worth a deliberate look rather than a reflex, because it cannot be undone by
-making it private again - anything pushed has been published.
+Nothing personal goes into a public drop. Not an address, not a host name, not
+a profile name, not a handle.
 
-- `.gitignore` covers `settings.cfg`, `hosts.dat`, `registered.dat`,
-  `account_id.txt`, `pin.txt`, `npsso.txt`, `steam.dat`, `xbox.dat` and
-  `assets/sce_module/`. Confirm none of them is in the history, not just the
-  working tree.
-- The logs under `/data` on the console hold candidate addresses and tokens.
-  They are not in the repository and should not be committed.
-- `docs/` quotes measured values from the owner's own console, including its LAN
-  address. That is in the history already.
+### Done
+
+The working tree is clean of it, checked rather than assumed:
+
+- **No credentials have ever been committed.** None of the eight gitignored
+  credential files - `settings.cfg`, `hosts.dat`, `registered.dat`,
+  `account_id.txt`, `pin.txt`, `npsso.txt`, `steam.dat`, `xbox.dat` - appears
+  anywhere in the history, nor does `assets/sce_module/`. A scan of tracked
+  sources for 64-character tokens found only checksums.
+- **No LAN addresses.** The development console and PC were in the docs and
+  baked into eight scripts as defaults. The scripts now *require* `PS5_HOST`
+  and fail with a usage message without it, which is also the right behaviour:
+  a script that silently defaults to an address sends packets at a stranger's
+  machine when someone else runs it. Examples use `192.168.1.50`, which is
+  nobody's.
+- **No host or profile names.** `steamprobe`'s output in `docs/steam.md`
+  quoted the PC's real host name; it now reads `P_HOST-00`.
+- **`tools/steamprobe` no longer ships a PC address.** `PROBE_UNICAST_HOST`
+  defaults to empty and the probe says how to set it, instead of carrying
+  someone's machine in the source.
+- **No handle in the docs.** Three sentences referred to the author by
+  initials; they now say what was done rather than who did it.
+
+The remaining addresses in the tree belong to Microsoft (`13.104.x`,
+`2603:1030::`) or are documentation prefixes (`2001:0::/32`, Teredo). Those
+are not personal and are worth keeping - they are what the measurements were
+taken against.
+
+### Not done, and it needs a decision
+
+**The git history still contains all of it.** Scrubbing the working tree does
+not remove what earlier commits recorded: the console's LAN address, the PC's
+host name, and the author's initials throughout the commit messages. Making
+the repository public publishes the history as well as the tip.
+
+Two options, and neither is free:
+
+1. **Rewrite the history** (`git filter-repo`) before going public. It works,
+   and it changes every commit hash - which breaks the branch already pushed,
+   and means a force-push. Anyone who has cloned keeps the old objects.
+2. **Accept it.** What is exposed is an RFC1918 address that identifies no
+   one outside the network it is on, a PC host name, and an initialism. The
+   actual secrets - tokens, registration keys, account ids - were never
+   committed.
+
+Decide this before the repository goes public, not after.
