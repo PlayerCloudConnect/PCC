@@ -123,21 +123,39 @@ The remaining addresses in the tree belong to Microsoft (`13.104.x`,
 are not personal and are worth keeping - they are what the measurements were
 taken against.
 
-### Not done, and it needs a decision
+### The history was rewritten too
 
-**The git history still contains all of it.** Scrubbing the working tree does
-not remove what earlier commits recorded: the console's LAN address, the PC's
-host name, and the author's initials throughout the commit messages. Making
-the repository public publishes the history as well as the tip.
+All 120 commits were rewritten with `git filter-branch` - file contents,
+commit messages and the commit identity. The identity mattered most: every
+commit had carried a real email address in both its author and committer
+fields. It now reads
 
-Two options, and neither is free:
+    Player Cloud Connect <365307231+PlayerCloudConnect@users.noreply.github.com>
 
-1. **Rewrite the history** (`git filter-repo`) before going public. It works,
-   and it changes every commit hash - which breaks the branch already pushed,
-   and means a force-push. Anyone who has cloned keeps the old objects.
-2. **Accept it.** What is exposed is an RFC1918 address that identifies no
-   one outside the network it is on, a PC host name, and an initialism. The
-   actual secrets - tokens, registration keys, account ids - were never
-   committed.
+which is the form GitHub links to the account, so the commits still count as
+its contributions while publishing no address.
 
-Decide this before the repository goes public, not after.
+Verified by cloning the result fresh and auditing it, rather than by trusting
+the run: 120 commits, one identity, nothing matching an address, a host name,
+the handle or a mail domain in any file of any commit, and no credential file
+ever present. The tip tree is byte-identical to what it was before the
+rewrite, so none of this changed the code.
+
+One trap worth knowing if this is ever done again: the first pass used
+`sed -E`, where `(C)` is a capture group, so the pattern
+`Copyright (C) 2026 <name>.` silently matched nothing. The addresses were
+replaced and the copyright lines were not, and only re-checking every commit
+afterwards caught it. Plain `sed` for anything containing parentheses.
+
+**The repository itself was then recreated.** A force-push leaves the old
+objects reachable on GitHub's servers by direct SHA URL for some time, and
+only GitHub support can garbage-collect them. Rather than ask, the old
+repository was renamed to `PCC-old-rewritten` and a fresh `PlayerCloudConnect/PCC`
+created and pushed to, so the published repository has never held the old
+objects at all. The URL is unchanged, which matters because it is in the
+catalogue record, `INSTALL.txt` and the About screen.
+
+`PCC-old-rewritten` is still there, private, holding the old history. Delete
+it once there is no doubt about the new one. The local bundle
+`../pcc-backup-before-rewrite.bundle` holds the pre-rewrite state if anything
+needs recovering.
