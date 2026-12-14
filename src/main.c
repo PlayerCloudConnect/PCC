@@ -319,43 +319,66 @@ static const char *CLOUD_TEXT[] = {
 static const char *HELP_TEXT[] = {
     "Signing in - what each backend needs",
     "",
-    "PlayStation Remote Play (works now).  No token. On the console you want to",
-    "stream from: Settings > System > Remote Play > Link Device shows an 8-digit",
-    "PIN. In PCC: Remote Play > pick it > {S}, then type the PIN. Pairing also",
-    "asks once for your PSN Account ID, the short base64 string from your profile.",
+    "PlayStation Remote Play (works).  No token needed for the stream itself.",
+    "On the console you want to stream FROM: Settings > System > Remote Play >",
+    "Link Device shows an 8-digit PIN. In PCC: Remote Play > pick it > {S}, then",
+    "type that PIN.",
     "",
-    "PlayStation Plus cloud (built, not yet proven).  Needs a PS Plus Premium",
-    "plan - which is region-limited - and an NPSSO sign-in token. Sign in to",
-    "PlayStation in a web browser, then open:",
+    "Pairing also needs your PSN Account ID, but PCC now works it out from your",
+    "NPSSO rather than asking - set the token once (below) and the Account ID",
+    "fills itself in. If Sony will not answer, the manual entry is still there.",
+    "",
+    "The NPSSO - one token, set from your phone",
+    "",
+    "Settings > PSN token > {X} offers to take it from a phone instead of the",
+    "on-screen keyboard. PCC puts a QR code, a web address and a 6-digit PIN on",
+    "the TV; open that on a phone already signed in to PlayStation, and paste",
+    "the token there. Sixty-four characters on a d-pad is the worst part of",
+    "setting this up, and that is what this is for.",
+    "",
+    "To fetch the token: sign in to PlayStation in a browser, then open",
     "",
     "      https://ca.account.sony.com/api/v1/ssocookie",
     "",
-    "It answers {\"npsso\":\"...\"}.  Type that into Settings, or save the whole",
-    "response to " PCC_DIR "/npsso.txt on this console - PCC reads it on",
-    "the next launch, copies it into settings.cfg and deletes the file. Tokens",
-    "lapse after roughly two months; redo it when cloud streaming stops working.",
-    "Treat it like a password: it can act as your account until it expires.",
+    "It answers {\"npsso\":\"...\"}.  Paste the whole thing - PCC takes the token",
+    "out of it. The keyboard still works if there is no second device: {O} at",
+    "the prompt. Tokens lapse after roughly two months. Treat it like a",
+    "password: it can act as your account until it expires. It travels over",
+    "your own network in the clear, so do the phone hand-off at home.",
     "",
-    "Steam Remote Play (works now).  No token. On the PC: Steam >",
-    "Settings > Remote Play > Enable Remote Play. In PCC: Steam > R1 finds the PC,",
-    "{S} starts pairing and shows a 4-digit PIN - type THAT into Steam on the",
-    "PC under Settings > Remote Play > Pair Steam Link. Then {X} to play.",
+    "Remembering a sign-in - the PIN",
     "",
-    "Steam has a second, different code: the security or connect code, which you",
-    "set on the PC and the client gives on every connect. If a host asks for it,",
-    "PCC prompts for it when streaming starts.",
+    "As a native app this console will not tell PCC its own id, and that id is",
+    "what the credential store used for a key. So PCC asks you for a PIN",
+    "instead, once, and encrypts with that. You type it at startup to unlock",
+    "saved pairings and sign-ins. Decline it and nothing is stored: everything",
+    "still works, it just has to be set up again next launch.",
     "",
-    "Xbox Cloud Gaming (sign-in and browsing work; streaming does not yet).",
-    "No token to fetch by hand: Xbox Cloud > {X} shows a short code and a QR",
-    "on screen. Scan the QR with a phone, or go to microsoft.com/link and type",
-    "the code. The sign-in is kept on this console, so it is asked for once;",
-    "{S} on that screen forgets it again.",
+    "A PIN is weaker than a console id and PCC does not pretend otherwise. What",
+    "protects it is that someone needs the file off this console first, and",
+    "that each guess costs real work to check.",
     "",
-    "{T} then opens the game grid. The whole xCloud catalogue is browsable;",
-    "an accent bar marks the ones your account can play, which needs Game Pass",
-    "Ultimate for anything beyond games you own outright. {X} does not launch",
-    "yet - the connection to Microsoft is made and encrypted, but the data",
-    "channels fault before a stream starts.",
+    "Steam Remote Play (works).  No token. On the PC: Steam > Settings >",
+    "Remote Play > Enable Remote Play. In PCC: Steam > R1 finds the PC, {S}",
+    "starts pairing and shows a 4-digit PIN - type THAT into Steam on the PC",
+    "under Settings > Remote Play > Pair Steam Link. Then {X} to play.",
+    "",
+    "Steam has a second, different code: the security or connect code, which",
+    "you set on the PC and the client gives on every connect. If a host asks",
+    "for it, PCC prompts for it when streaming starts.",
+    "",
+    "Xbox Cloud Gaming (works).  No token to fetch by hand: Xbox Cloud > {X}",
+    "shows a short code and a QR on screen. Scan the QR with a phone, or go to",
+    "microsoft.com/link and type the code. The code takes a few seconds to",
+    "arrive - PCC is asking Microsoft for it over HTTPS.",
+    "",
+    "{T} then opens the game grid. The whole xCloud catalogue is browsable; an",
+    "accent bar marks the ones your account can play, which needs Game Pass",
+    "Ultimate for anything beyond games you own outright. {X} launches.",
+    "",
+    "PlayStation Plus cloud (built, not yet proven).  Needs a PS Plus Premium",
+    "plan, which is region-limited, and the same NPSSO as above. This is the",
+    "one backend here that has not been seen working end to end.",
     "",
     "{O}: back",
 };
@@ -365,13 +388,24 @@ static const char *ABOUT_TEXT[] = {
     "PCC - Player Cloud Connect   v" PCC_VERSION,
     "",
     "An original PS5 homebrew game-streaming client. Games run on hardware you",
-    "own; only video and audio come down, and your controller input goes up.",
-    "Nothing is downloaded, decrypted or installed on this console.",
+    "own or rent; only video and audio come down, and your controller input",
+    "goes up. Nothing is downloaded, decrypted or installed on this console.",
     "",
-    "Protocol engine: libchiaki (open source Remote Play implementation).",
+    "Three backends work: PlayStation Remote Play, Steam Remote Play, and Xbox",
+    "Cloud Gaming. PS Plus cloud is built but unproven.",
+    "",
+    "PCC runs as a native app with its own tile on the home screen, rather than",
+    "as a payload loaded through the browser. That difference is most of the",
+    "work: a title is given far less by the system than a payload is, and the",
+    "parts that had to be rebuilt by hand - the allocator, the sockets, the",
+    "non-blocking reads - are listed in docs/native-app.md.",
+    "",
+    "Protocol engines: libchiaki for Remote Play, ihslib for Steam,",
+    "libdatachannel and libjuice for Xbox Cloud.",
+    "",
     "Video decode is software (libavcodec) - the PS5 hardware decoder is not",
-    "wired up yet, so 1080p60 HEVC is demanding. Lower it in Settings if the",
-    "picture stutters.",
+    "wired up, so 1080p60 is demanding. Lower it in Settings if the picture",
+    "stutters.",
     "",
     "Not affiliated with, endorsed by or sponsored by Sony Interactive",
     "Entertainment. No DRM circumvention; no copy of any game is made.",
@@ -635,8 +669,8 @@ static int stick_step(SDL_Joystick *pad, int axis, int *held, Uint32 *next_at)
 /* Signing in runs to forty-odd lines, which is three screenfuls of a tile
  * this size. Pages, rather than a single column running off the bottom. */
 #define HELP_PITCH 32
-#define HELP_PER_PAGE 21
-#define HELP_PAGES ((NHELP + HELP_PER_PAGE - 1) / HELP_PER_PAGE)
+#define HELP_VISIBLE 21
+
 
 /* ---- Xbox sign-in ------------------------------------------------------
  *
@@ -1120,7 +1154,9 @@ int main(void)
     SDL_Surface *legendTx[2] = { NULL, NULL };
     memset(legend, 0, sizeof legend);
     memset(legend_shown, 0, sizeof legend_shown);
-    int helpPage = 0;
+    int helpTop = 0;
+    Uint32 help_dpad_at = 0;
+    int help_dpad_held = 0;
 
     int sel = 0;
     int running = 1;
@@ -1148,7 +1184,7 @@ int main(void)
         { "Settings",       "Stream quality, the exit combo, credentials.",          "", PCC_HOME_NONE },
         { "Signing in",     "What each backend needs, and where to get it.",         "", PCC_HOME_NONE },
         { "About",          "What PCC is, and what it is built from.",               "", PCC_HOME_NONE },
-        { "Exit",           "Close PCC, or hold Circle for three seconds.",          "", PCC_HOME_NONE },
+        { "Exit",           "Close PCC, or hold Circle for two seconds.",          "", PCC_HOME_NONE },
     };
 
     int stick_l_held = 0, stick_r_held = 0;
@@ -1216,10 +1252,26 @@ int main(void)
      * is one stray press away from closing the app - and it is also "back"
      * everywhere else, so the two meanings sat on the same tap. A hold
      * separates them: tap still backs out of a screen, and only a deliberate
-     * three seconds exits. PCC_QUIT_HOLD_MS is long for the same reason the
+     * two seconds exits. PCC_QUIT_HOLD_MS is long for the same reason the
      * stream exit combos are awkward, and the bar drawn at the end of the
      * frame is what stops a three-second wait feeling like a dead button. */
-#define PCC_QUIT_HOLD_MS 3000u
+#define PCC_QUIT_HOLD_MS 2000u
+
+/* The exit meter, down the right of the screen.
+ *
+ * To the right of the tile rather than under it: 1560 is the tile's right
+ * edge and the screen is 1920, so there are 360 unused pixels there and none
+ * of them are covering anything. A bar on the control panel sat among the
+ * legends, where it read as one more label.
+ *
+ * It drains rather than fills, and that is the whole point of the shape -
+ * everyone who has played anything knows what an emptying bar means, and it
+ * means the same thing here. Green to amber to red as it goes. */
+#define PCC_EXIT_W   38
+#define PCC_EXIT_X   (PCC_TILE_X + PCC_TILE_W + 50)   /* 1610 */
+#define PCC_EXIT_Y   (PCC_TILE_Y + 70)
+#define PCC_EXIT_H   (PCC_TILE_H - 190)
+#define PCC_EXIT_SEG 7                                /* notches, like pips */
     Uint32 circle_since = 0;
     Uint32 circle_held  = 0;
     /* Rendered once, on the first hold, and kept. The bar alone says that
@@ -1303,7 +1355,7 @@ int main(void)
                             if (sv.result) {
                                 SDL_FreeSurface(sv.result);
                             }
-                            sv.result = pcc_ui_render(fItem, stm);
+                            sv.result = pcc_ui_render_wrap(fItem, stm, PCC_TILE_W - 2 * PCC_TILE_PAD);
                         }
                         view = VIEW_STEAM;
                     } else if (sel == 4) {
@@ -1313,7 +1365,7 @@ int main(void)
                         settings_build_rows(&set, fItem, setLabelTx, setValueTx);
                         view = VIEW_SETTINGS;
                     } else if (sel == 6) {
-                        helpPage = 0;
+                        helpTop = 0;
                         view = VIEW_HELP;
                     } else if (sel == 7) {
                         view = VIEW_ABOUT;
@@ -1366,7 +1418,7 @@ int main(void)
                     if (hv.result) {
                         SDL_FreeSurface(hv.result);
                     }
-                    hv.result = pcc_ui_render(fItem, st);
+                    hv.result = pcc_ui_render_wrap(fItem, st, PCC_TILE_W - 2 * PCC_TILE_PAD);
                     pcc_notify(st);
                 } else if (b == BTN_SQUARE && hv.n > 0) {
                     PccHost *h = &hv.hosts[hv.sel];
@@ -1475,7 +1527,7 @@ int main(void)
                     if (hv.result) {
                         SDL_FreeSurface(hv.result);
                     }
-                    hv.result = pcc_ui_render(fItem, st);
+                    hv.result = pcc_ui_render_wrap(fItem, st, PCC_TILE_W - 2 * PCC_TILE_PAD);
                     pcc_notify(st);
                 } else if (b == BTN_TRIANGLE && hv.n > 0) {
                     PccHost *h = &hv.hosts[hv.sel];
@@ -1490,7 +1542,7 @@ int main(void)
                     if (hv.result) {
                         SDL_FreeSurface(hv.result);
                     }
-                    hv.result = pcc_ui_render(fItem, st);
+                    hv.result = pcc_ui_render_wrap(fItem, st, PCC_TILE_W - 2 * PCC_TILE_PAD);
                     pcc_notify(st);
                 }
                 continue;
@@ -1534,7 +1586,7 @@ int main(void)
                     if (pv.result) {
                         SDL_FreeSurface(pv.result);
                     }
-                    pv.result = pcc_ui_render(fItem, st);
+                    pv.result = pcc_ui_render_wrap(fItem, st, PCC_TILE_W - 2 * PCC_TILE_PAD);
                     pcc_notify(st);
                 } else if (b == BTN_CIRCLE) {
                     free_surfaces(pv.rows, PCC_HOSTS_MAX);
@@ -1655,7 +1707,7 @@ int main(void)
                     if (sv.result) {
                         SDL_FreeSurface(sv.result);
                     }
-                    sv.result = pcc_ui_render(fItem, stm);
+                    sv.result = pcc_ui_render_wrap(fItem, stm, PCC_TILE_W - 2 * PCC_TILE_PAD);
                     pcc_notify(stm);
                 } else if (b == BTN_DPUP && sv.st.count > 0) {
                     sv.sel = (sv.sel - 1 + sv.st.count) % sv.st.count;
@@ -1680,7 +1732,7 @@ int main(void)
                     if (sv.result) {
                         SDL_FreeSurface(sv.result);
                     }
-                    sv.result = pcc_ui_render(fItem, stm);
+                    sv.result = pcc_ui_render_wrap(fItem, stm, PCC_TILE_W - 2 * PCC_TILE_PAD);
                     pcc_notify(stm);
                 } else if (b == BTN_CROSS && sv.st.count > 0) {
                     pcc_steam_log_clear(&sv.st);
@@ -1710,7 +1762,7 @@ int main(void)
                     if (sv.result) {
                         SDL_FreeSurface(sv.result);
                     }
-                    sv.result = pcc_ui_render(fItem, stm);
+                    sv.result = pcc_ui_render_wrap(fItem, stm, PCC_TILE_W - 2 * PCC_TILE_PAD);
                     pcc_notify(stm);
                 } else if (b == BTN_CIRCLE) {
                     view = VIEW_MENU;
@@ -1844,7 +1896,7 @@ int main(void)
                     if (cv.result) {
                         SDL_FreeSurface(cv.result);
                     }
-                    cv.result = pcc_ui_render(fItem, st);
+                    cv.result = pcc_ui_render_wrap(fItem, st, PCC_TILE_W - 2 * PCC_TILE_PAD);
                     pcc_notify(st);
                 } else if (b == BTN_DPUP && cv.cat.count > 0) {
                     cv.sel = (cv.sel - 1 + cv.cat.count) % cv.cat.count;
@@ -1867,7 +1919,7 @@ int main(void)
                     if (cv.result) {
                         SDL_FreeSurface(cv.result);
                     }
-                    cv.result = pcc_ui_render(fItem, st);
+                    cv.result = pcc_ui_render_wrap(fItem, st, PCC_TILE_W - 2 * PCC_TILE_PAD);
                     pcc_notify(st);
                 } else if (b == BTN_CIRCLE) {
                     view = VIEW_MENU;
@@ -1877,11 +1929,11 @@ int main(void)
 
             /* ---- signing in ---- */
             if (view == VIEW_HELP) {
-                if ((b == BTN_R1 || b == BTN_DPDOWN) && helpPage < HELP_PAGES - 1) {
-                    helpPage++;
-                } else if ((b == BTN_L1 || b == BTN_DPUP) && helpPage > 0) {
-                    helpPage--;
-                } else if (b == BTN_CIRCLE) {
+                /* No L1/R1 here any more: this screen scrolls, and the
+                 * scrolling is polled per frame above so that a held d-pad or
+                 * a held stick keeps moving. Nothing to do on a button press
+                 * except leave. */
+                if (b == BTN_CIRCLE) {
                     view = VIEW_MENU;
                 }
                 continue;
@@ -1904,6 +1956,51 @@ int main(void)
             int step = sl ? sl : sr;
             if (step) {
                 sel = (sel + step + NITEMS) % NITEMS;
+            }
+        } else if (view == VIEW_HELP) {
+            /* Help scrolls a line at a time instead of turning pages.
+             *
+             * Pages meant the thing someone came looking for could be the
+             * first line of page two, with no sign from page one that it
+             * existed. A column that moves shows its own continuity.
+             *
+             * Right stick and d-pad only, as asked. The left stick is left
+             * out deliberately: it stands in for the d-pad everywhere else,
+             * and on a reading screen a thumb resting on it should not move
+             * the text. The d-pad is polled rather than evented for the same
+             * reason the sticks are - a held button generates one event and
+             * then silence, and holding down is how anyone reads a long
+             * page. */
+            int sr = stick_step(pad, STICK_RY, &stick_r_held, &stick_r_at);
+            int step = sr;
+
+            if (pad && !step && SDL_GetTicks() >= help_dpad_at) {
+                if (SDL_JoystickGetButton(pad, BTN_DPDOWN)) {
+                    step = 1;
+                } else if (SDL_JoystickGetButton(pad, BTN_DPUP)) {
+                    step = -1;
+                }
+                if (step) {
+                    help_dpad_at = SDL_GetTicks()
+                                 + (help_dpad_held ? STICK_REPEAT
+                                                   : STICK_FIRST);
+                    help_dpad_held = 1;
+                }
+            }
+            if (pad && !SDL_JoystickGetButton(pad, BTN_DPDOWN)
+                && !SDL_JoystickGetButton(pad, BTN_DPUP)) {
+                help_dpad_held = 0;
+                help_dpad_at = 0;
+            }
+
+            if (step) {
+                helpTop += step;
+                if (helpTop > NHELP - HELP_VISIBLE) {
+                    helpTop = NHELP - HELP_VISIBLE;
+                }
+                if (helpTop < 0) {
+                    helpTop = 0;
+                }
             }
         }
 
@@ -1956,7 +2053,15 @@ int main(void)
 
         legend[0][0] = legend[1][0] = '\0';
 
-        if (have_home && view != VIEW_MENU) {
+        /* Clip every opened screen to the tile, with or without the room
+         * behind it.
+         *
+         * This used to depend on have_home, which meant that on an install
+         * without the background image nothing was clipped at all and a long
+         * line ran straight out across the screen. The layout does not depend
+         * on the image - rowW is chosen so the list screens land on the
+         * tile's inner edges either way - so neither should the clipping. */
+        if (view != VIEW_MENU) {
             SDL_SetClipRect(s, &inner);
         }
 
@@ -2053,10 +2158,16 @@ int main(void)
                 pcc_ui_blit(s, hv.rows[i], x - 180, y);
             }
             if (hv.n == 0) {
-                SDL_Surface *none = pcc_ui_render(fItem,
-                    "No consoles answered. Check both are on the same network, then press R1.");
+                /* Wrapped and centred on the TILE, not the screen. At this
+                 * length a single line is wider than the tile, so centring it
+                 * on the screen put its ends outside on both sides - the clip
+                 * then cut them, which is tidy and unreadable. */
+                SDL_Surface *none = pcc_ui_render_wrap(fItem,
+                    "No consoles answered. Check both are on the same network, then press R1.",
+                    inner.w);
                 if (none) {
-                    pcc_ui_blit(s, none, (SCR_W - none->w) / 2, y0 + 120);
+                    pcc_ui_blit(s, none,
+                                inner.x + (inner.w - none->w) / 2, y0 + 120);
                     SDL_FreeSurface(none);
                 }
             }
@@ -2487,16 +2598,38 @@ int main(void)
             }
             SDL_UnlockMutex(xv.mu);
         } else if (view == VIEW_HELP) {
-            /* Tighter leading than the other text screens: this one is long,
-             * and splitting it over two pages would bury the thing people came
-             * looking for. */
-            int first = helpPage * HELP_PER_PAGE;
-            for (int i = first; i < NHELP && i < first + HELP_PER_PAGE; i++) {
-                pcc_ui_blit(s, helpTx[i], tx_x, 196 + (i - first) * HELP_PITCH);
+            /* Tighter leading than the other text screens, because this one
+             * is long - and it scrolls rather than paging, so the length is
+             * no longer something the reader has to navigate around. */
+            for (int i = helpTop; i < NHELP && i < helpTop + HELP_VISIBLE;
+                 i++) {
+                pcc_ui_blit(s, helpTx[i], tx_x,
+                            196 + (i - helpTop) * HELP_PITCH);
             }
+
+            /* A bar down the inner edge showing how much is above and below.
+             * Without it a scrolling column gives no sense of its own size,
+             * which is the one thing paging did well. */
+            if (NHELP > HELP_VISIBLE) {
+                int tr_x = inner.x + inner.w - 10;
+                int tr_y = 196;
+                int tr_h = HELP_VISIBLE * HELP_PITCH;
+                SDL_Rect trough = { tr_x, tr_y, 4, tr_h };
+                SDL_FillRect(s, &trough, SDL_MapRGB(s->format, 40, 34, 58));
+
+                int knob_h = tr_h * HELP_VISIBLE / NHELP;
+                if (knob_h < 24) {
+                    knob_h = 24;
+                }
+                SDL_Rect knob = { tr_x, tr_y
+                                    + (tr_h - knob_h) * helpTop
+                                      / (NHELP - HELP_VISIBLE),
+                                  4, knob_h };
+                SDL_FillRect(s, &knob, SDL_MapRGB(s->format, 200, 27, 216));
+            }
+
             snprintf(legend[0], sizeof legend[0],
-                     "page %d/%d    L1 / R1: turn    " PCC_B_CIRCLE ": back",
-                     helpPage + 1, HELP_PAGES);
+                     "Right stick or d-pad: scroll    " PCC_B_CIRCLE ": back");
         } else if (view == VIEW_ABOUT) {
             for (int i = 0; i < NABOUT; i++) {
                 pcc_ui_blit(s, aboutTx[i], tx_x, 200 + i * 44);
@@ -2531,29 +2664,68 @@ int main(void)
          * frame. It starts after a short grace period so an ordinary "back"
          * tap never flashes it. */
         if (circle_held > 250) {
-            double frac = (double)circle_held / (double)PCC_QUIT_HOLD_MS;
-            if (frac > 1.0) {
-                frac = 1.0;
+            double spent = (double)circle_held / (double)PCC_QUIT_HOLD_MS;
+            if (spent > 1.0) {
+                spent = 1.0;
             }
-            SDL_Rect track;
-            track.x = PCC_TILE_X;
-            track.y = PCC_STRIP_Y + PCC_STRIP_H - 10;
-            track.w = PCC_TILE_W;
-            track.h = 6;
-            SDL_FillRect(s, &track, SDL_MapRGB(s->format, 28, 32, 48));
-            SDL_Rect fill = track;
-            fill.w = (int)(PCC_TILE_W * frac);
-            SDL_FillRect(s, &fill, SDL_MapRGB(s->format, 200, 27, 216));
+            double left = 1.0 - spent;
+
+            /* Frame, then well, then what is left of it. FillRect only - no
+             * font and no allocation on a path that runs every frame. */
+            SDL_Rect frame = { PCC_EXIT_X - 4, PCC_EXIT_Y - 4,
+                               PCC_EXIT_W + 8, PCC_EXIT_H + 8 };
+            SDL_FillRect(s, &frame, SDL_MapRGB(s->format, 120, 96, 160));
+
+            SDL_Rect well = { PCC_EXIT_X, PCC_EXIT_Y, PCC_EXIT_W, PCC_EXIT_H };
+            SDL_FillRect(s, &well, SDL_MapRGB(s->format, 18, 16, 28));
+
+            int lit = (int)(PCC_EXIT_H * left);
+            if (lit > 0) {
+                /* Green while there is room, amber as it goes, red at the
+                 * end - the colours a health bar has always used, so nobody
+                 * has to be told what it means. */
+                Uint8 r, g, b;
+                if (left > 0.55) {
+                    r = 80;  g = 220; b = 110;
+                } else if (left > 0.25) {
+                    r = 230; g = 180; b = 60;
+                } else {
+                    r = 225; g = 60;  b = 60;
+                }
+                /* Drains downward: the top empties first, so the remaining
+                 * block sits on the floor of the well. */
+                SDL_Rect bar = { PCC_EXIT_X, PCC_EXIT_Y + (PCC_EXIT_H - lit),
+                                 PCC_EXIT_W, lit };
+                SDL_FillRect(s, &bar, SDL_MapRGB(s->format, r, g, b));
+
+                /* A lighter column down one side, so it reads as a tube
+                 * rather than a flat rectangle. */
+                SDL_Rect gloss = { PCC_EXIT_X + 4, bar.y, 6, lit };
+                SDL_FillRect(s, &gloss,
+                             SDL_MapRGB(s->format,
+                                        (Uint8)(r + (255 - r) / 3),
+                                        (Uint8)(g + (255 - g) / 3),
+                                        (Uint8)(b + (255 - b) / 3)));
+            }
+
+            /* Notches across the well, the whole height, so the amount left
+             * can be read at a glance instead of estimated. */
+            for (int seg = 1; seg < PCC_EXIT_SEG; seg++) {
+                SDL_Rect tick = { PCC_EXIT_X,
+                                  PCC_EXIT_Y + seg * PCC_EXIT_H / PCC_EXIT_SEG,
+                                  PCC_EXIT_W, 2 };
+                SDL_FillRect(s, &tick, SDL_MapRGB(s->format, 18, 16, 28));
+            }
 
             if (!quitTx && fSmall) {
-                quitTx = pcc_ui_render(fSmall,
-                                       "Leaving PCC - keep holding "
-                                       PCC_B_CIRCLE);
+                quitTx = pcc_ui_render(fSmall, "EXIT");
             }
             if (quitTx) {
+                /* Above the bar, horizontal. SDL_ttf cannot turn a surface on
+                 * its side, and one short word does not need it. */
                 pcc_ui_blit(s, quitTx,
-                            PCC_TILE_X + (PCC_TILE_W - quitTx->w) / 2,
-                            track.y - quitTx->h - 8);
+                            PCC_EXIT_X + (PCC_EXIT_W - quitTx->w) / 2,
+                            PCC_EXIT_Y - quitTx->h - 10);
             }
         }
 

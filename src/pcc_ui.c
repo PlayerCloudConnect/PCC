@@ -210,6 +210,26 @@ SDL_Surface *pcc_ui_render(TTF_Font *f, const char *str)
     return TTF_RenderUTF8_Blended(f, str[0] ? str : " ", wh);
 }
 
+SDL_Surface *pcc_ui_render_wrap(TTF_Font *f, const char *str, int wrap_px)
+{
+    if (!f || !str) {
+        return NULL;
+    }
+    if (wrap_px <= 0) {
+        return pcc_ui_render(f, str);
+    }
+    /* Button markers and wrapping do not mix: render_legend lays glyphs out
+     * by hand on one line, and there is nothing sensible it could do with a
+     * wrap point. Status text does not carry markers, so the one-line path
+     * still handles anything that does. */
+    if (strchr(str, '{')) {
+        return pcc_ui_render(f, str);
+    }
+    SDL_Color wh = { 255, 255, 255, 255 };
+    return TTF_RenderUTF8_Blended_Wrapped(f, str[0] ? str : " ", wh,
+                                          (Uint32)wrap_px);
+}
+
 void pcc_ui_blit(SDL_Surface *dst, SDL_Surface *txt, int x, int y)
 {
     if (!dst || !txt) {

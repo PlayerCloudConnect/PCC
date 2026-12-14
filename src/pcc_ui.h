@@ -40,6 +40,18 @@
  * shapes drawn and supersampled, on one baseline. */
 SDL_Surface *pcc_ui_render(TTF_Font *f, const char *str);
 
+/* As pcc_ui_render, but broken into lines so it fits `wrap_px` wide.
+ *
+ * For anything whose length PCC does not control - a status line quoting a
+ * service's answer, a host name, an error. Those used to be rendered as one
+ * long line, which ran out past the tile and across the room behind it; a
+ * clip rectangle cut them off mid-word instead, which is tidier and no more
+ * readable. Wrapping keeps the whole sentence inside the tile.
+ *
+ * Button markers are not wrapped - see the note in the implementation - so a
+ * legend passed here still comes back as one line. */
+SDL_Surface *pcc_ui_render_wrap(TTF_Font *f, const char *str, int wrap_px);
+
 /* Blit `txt` at (x,y); no-op if `txt` is NULL. */
 void pcc_ui_blit(SDL_Surface *dst, SDL_Surface *txt, int x, int y);
 
