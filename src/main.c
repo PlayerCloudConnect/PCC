@@ -407,6 +407,9 @@ static const char *ABOUT_TEXT[] = {
     "wired up, so 1080p60 is demanding. Lower it in Settings if the picture",
     "stutters.",
     "",
+    "Found a bug, or want something changed? Reports go here:",
+    "github.com/PlayerCloudConnect/PCC/issues",
+    "",
     "Not affiliated with, endorsed by or sponsored by Sony Interactive",
     "Entertainment. No DRM circumvention; no copy of any game is made.",
     "",
@@ -670,6 +673,12 @@ static int stick_step(SDL_Joystick *pad, int axis, int *held, Uint32 *next_at)
  * this size. Pages, rather than a single column running off the bottom. */
 #define HELP_PITCH 32
 #define HELP_VISIBLE 21
+
+/* About scrolls on the same terms as Help. Its text outgrew the tile as
+ * well: at the old flat 44px leading only the first sixteen lines landed
+ * above inner's bottom edge and the rest were clipped away unread. */
+#define ABOUT_PITCH 32
+#define ABOUT_VISIBLE 21
 
 
 /* ---- Xbox sign-in ------------------------------------------------------
@@ -1155,6 +1164,7 @@ int main(void)
     memset(legend, 0, sizeof legend);
     memset(legend_shown, 0, sizeof legend_shown);
     int helpTop = 0;
+    int aboutTop = 0;
     Uint32 help_dpad_at = 0;
     int help_dpad_held = 0;
 
@@ -1368,6 +1378,7 @@ int main(void)
                         helpTop = 0;
                         view = VIEW_HELP;
                     } else if (sel == 7) {
+                        aboutTop = 0;
                         view = VIEW_ABOUT;
                     } else if (sel == NITEMS - 1) {
                         running = 0;
@@ -1957,7 +1968,7 @@ int main(void)
             if (step) {
                 sel = (sel + step + NITEMS) % NITEMS;
             }
-        } else if (view == VIEW_HELP) {
+        } else if (view == VIEW_HELP || view == VIEW_ABOUT) {
             /* Help scrolls a line at a time instead of turning pages.
              *
              * Pages meant the thing someone came looking for could be the
@@ -1994,12 +2005,18 @@ int main(void)
             }
 
             if (step) {
-                helpTop += step;
-                if (helpTop > NHELP - HELP_VISIBLE) {
-                    helpTop = NHELP - HELP_VISIBLE;
+                /* Both reading screens scroll through this one branch, so
+                 * the bounds come from whichever of them is open. */
+                int *top    = (view == VIEW_HELP) ? &helpTop : &aboutTop;
+                int nlines  = (view == VIEW_HELP) ? NHELP : NABOUT;
+                int visible = (view == VIEW_HELP) ? HELP_VISIBLE
+                                                  : ABOUT_VISIBLE;
+                *top += step;
+                if (*top > nlines - visible) {
+                    *top = nlines - visible;
                 }
-                if (helpTop < 0) {
-                    helpTop = 0;
+                if (*top < 0) {
+                    *top = 0;
                 }
             }
         }
@@ -2631,10 +2648,34 @@ int main(void)
             snprintf(legend[0], sizeof legend[0],
                      "Right stick or d-pad: scroll    " PCC_B_CIRCLE ": back");
         } else if (view == VIEW_ABOUT) {
-            for (int i = 0; i < NABOUT; i++) {
-                pcc_ui_blit(s, aboutTx[i], tx_x, 200 + i * 44);
+            for (int i = aboutTop; i < NABOUT && i < aboutTop + ABOUT_VISIBLE;
+                 i++) {
+                pcc_ui_blit(s, aboutTx[i], tx_x,
+                            196 + (i - aboutTop) * ABOUT_PITCH);
             }
-            snprintf(legend[0], sizeof legend[0], PCC_B_CIRCLE ": back");
+
+            /* Same bar as Help's, for the same reason: a column that moves
+             * should show how much of itself is still out of sight. */
+            if (NABOUT > ABOUT_VISIBLE) {
+                int tr_x = inner.x + inner.w - 10;
+                int tr_y = 196;
+                int tr_h = ABOUT_VISIBLE * ABOUT_PITCH;
+                SDL_Rect trough = { tr_x, tr_y, 4, tr_h };
+                SDL_FillRect(s, &trough, SDL_MapRGB(s->format, 40, 34, 58));
+
+                int knob_h = tr_h * ABOUT_VISIBLE / NABOUT;
+                if (knob_h < 24) {
+                    knob_h = 24;
+                }
+                SDL_Rect knob = { tr_x, tr_y
+                                    + (tr_h - knob_h) * aboutTop
+                                      / (NABOUT - ABOUT_VISIBLE),
+                                  4, knob_h };
+                SDL_FillRect(s, &knob, SDL_MapRGB(s->format, 200, 27, 216));
+            }
+
+            snprintf(legend[0], sizeof legend[0],
+                     "Right stick or d-pad: scroll    " PCC_B_CIRCLE ": back");
         }
 
         /* Out of the tile, and onto the control panel below it. */
