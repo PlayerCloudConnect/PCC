@@ -72,7 +72,7 @@ int sceSystemServiceLoadExec(const char *, const char **);
  * resolves to a null address, which is what the guard below tests. */
 extern int pcc_dm_slow __attribute__((weak));
 
-#define PCC_VERSION "1.17.0"
+#define PCC_VERSION "1.18.0"
 
 /* System notification (hand-declared; not in SDL). */
 typedef struct notify_request {
